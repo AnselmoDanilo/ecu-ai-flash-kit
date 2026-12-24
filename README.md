@@ -1,149 +1,157 @@
-# 🚗🤖 ECU AI Flash Kit — Leitura e Gravação Segura de ECU com IA
+# ecu-ai-flash-kit
 
-> **Um kit completo, visual e auditado que mostra como usar Inteligência Artificial como "copiloto de segurança" para ler o backup original e gravar um arquivo pronto na central eletrônica (ECU) do carro — sem risco de cliques errados e com travas automáticas contra falhas.**
+Tools, resilient bridge protocol (`ROTP v1.1`), documentation, and an AI agent skill for **OBD-II ECU backup reading (`Read`) and writing (`Write`)** with automated safety checks.
 
----
-
-## 🎯 Explicação Simplificada (Para Leigos — Entenda em 2 Minutos)
-
-Imagine que a **ECU (Central Eletrônica)** é o **cérebro do motor** do carro. Dentro dela existe um chip de memória que guarda um arquivo de software (como o sistema operacional de um celular).
-
-Neste projeto, fazemos **duas operações básicas**:
-1. **📖 Leitura (`Read` / Backup):** tirar uma cópia exata e intacta do software que já está dentro do carro (como fazer backup das fotos antes de formatar o celular).
-2. **✍️ Gravação (`Write`):** enviar um arquivo pronto e já verificado de volta para a ECU — passando antes por **4 travas de segurança**.
-
-### Onde entra a Inteligência Artificial?
-A IA **não "adivinha" nada** e **não grava o carro sozinha**. Ela atua como uma **Torre de Controle de Aviação (Pre-Flight)**:
-
-| Sem IA (processo manual comum) | Com IA + Skill de Segurança (este projeto) |
-|---|---|
-| Você pode clicar no arquivo errado ou de tamanho errado | A IA confere **tamanho exato, 62 checksums e hash `SHA-256`** automaticamente |
-| Uma queda de bateria ou Wi-Fi pode travar a central | O sistema mede **100 pings + voltagem da bateria** e **bloqueia** se algo estiver fora |
-| Um clique acidental pode iniciar a gravação antes da hora | O túnel nasce **travado em modo Somente Leitura** (`READ_ONLY`) |
-| Fácil esquecer passos depois de gravar | A IA exige **sua confirmação explícita** e guia o pós-gravação passo a passo |
+This repository covers only the **communication, integrity verification, and flashing workflow**, along with the ready-to-flash `v1.4` release binary for a matching ECU. It intentionally excludes any reverse-engineering or map-creation material.
 
 ---
 
-## 🗺️ Como Tudo Se Conecta (Visão Visual)
+## How it works (plain English)
+
+An ECU (Engine Control Unit) is the computer that runs the engine. Inside it sits flash memory storing the vehicle's firmware and calibration data. This toolkit handles two operations:
+
+1. **Read (`Backup`):** pull an exact copy of what is currently inside the ECU before making any changes.
+2. **Write (`Flash`):** send a verified binary back into the ECU after passing automated safety gates.
+
+Where does the AI agent fit in? Instead of flashing by hand and risking a missed step, the agent follows a fixed runbook (the included *Skill*). Before anything can be written, the software checks file size, internal checksums, `SHA-256`, network latency, and battery voltage. The bridge starts locked in **`READ_ONLY`** mode by default and only unlocks after every check passes and a human explicitly confirms.
+
+---
+
+## System overview
 
 ```mermaid
 flowchart LR
-    subgraph CARRO["🚗 DENTRO DO CARRO"]
-        BAT["🔋 Bateria + Carregador<br/>(Energia firme ≥ 12,5 V)"]
-        ECU["🧠 ECU do Motor<br/>(Cérebro do carro)"]
-        OBD["🔌 Porta OBD-II<br/>(Tomada de diagnóstico)"]
-        TAC["🧰 Tactrix OpenPort 2.0<br/>(Tradutor USB ↔ Carro)"]
-        CEL["📱 Smartphone Android<br/>(App ROTP Cockpit + Cabo OTG)"]
-        BAT -. "Mantém voltagem estável" .-> ECU
-        ECU <-->|"Rede CAN 500 kbps"| OBD
-        OBD <-->|"Cabo OBD"| TAC
-        TAC <-->|"Cabo USB-OTG"| CEL
+    subgraph CAR["Inside the vehicle"]
+        BAT["Battery + Stabilized Charger<br/>(minimum 12.5 V)"]
+        ECU["Engine ECU"]
+        OBD["OBD-II Port"]
+        TAC["Tactrix OpenPort 2.0<br/>(USB <-> CAN 500 kbps)"]
+        CEL["Android Phone<br/>(ROTP Cockpit + OTG Cable)"]
+        BAT -. "Stable power" .-> ECU
+        ECU <-->|"CAN 500 kbps"| OBD
+        OBD <--> TAC
+        TAC <-->|"USB-OTG"| CEL
     end
 
-    subgraph REDE["📶 WI-FI PRIVADO LOCAL"]
-        WIFI["🛡️ Túnel ROTP v1.1<br/>CRC32 + Reconexão 12s + Token"]
+    subgraph NET["Private local Wi-Fi"]
+        WIFI["ROTP v1.1 Tunnel<br/>CRC32 + 12s Grace Window + Token"]
     end
 
-    subgraph PC["💻 COMPUTADOR WINDOWS"]
-        HUB["🛰️ ROTP Hub<br/>(Trava READ_ONLY + Semáforo)"]
-        DLL["🧩 Driver Virtual J2534<br/>(Simula cabo direto no PC)"]
-        PCM["💾 PCMflash + Dongle USB<br/>(Grava e confere CRC)"]
-        AI["🤖 Agente de IA + Skill<br/>(Audita tudo e pede seu OK)"]
-        HUB <-->|"Apenas 127.0.0.1"| DLL
+    subgraph PC["Windows workstation"]
+        HUB["ROTP Hub (port 9254)<br/>READ_ONLY Lock + Pre-Flight"]
+        DLL["Virtual J2534 Driver (32-bit)<br/>ROTPPhoneJ2534.dll"]
+        PCM["PCMflash + USB License Dongle"]
+        AI["AI Agent + Skill<br/>Audits gates and guides workflow"]
+        HUB <-->|"127.0.0.1 only"| DLL
         DLL <--> PCM
-        AI -->|"Comanda e audita"| HUB
-        AI -->|"Lê status e logs"| PCM
+        AI -->|"Pre-Flight / Commands"| HUB
+        AI -->|"Logs and verification"| PCM
     end
 
-    CEL <-->|"WebSocket LAN"| WIFI
-    WIFI <-->|"Porta 9254"| HUB
+    CEL <-->|"WebSocket"| WIFI
+    WIFI <--> HUB
 ```
 
 ---
 
-## 🚦 O "Semáforo de Segurança" (Antes de Gravar Qualquer Byte)
+## Safety gate flow before writing
 
-Antes de liberar uma gravação, a IA testa a rede, a bateria, os drivers e o arquivo `.bin`, gerando um semáforo automático:
+Before a write is permitted, the hub runs a 100-ping network test, reads real battery voltage on OBD-II pin 16, verifies local Windows drivers, and audits the `.bin` file.
 
 ```mermaid
 flowchart TD
-    START(["🚀 Iniciar Processo"]) --> CHECK["🔍 Pre-Flight Automático<br/>100 pings · Bateria · Cabo USB · Dongle · Driver"]
-    CHECK --> GATE{"🚦 Qual a cor do Semáforo?"}
-    GATE -->|"🔴 RED<br/>Perda > 0% ou Bateria < 12,1 V"| STOP1["⛔ TUDO BLOQUEADO<br/>Corrigir Wi-Fi ou carregador"]
-    GATE -->|"🟡 YELLOW<br/>Bateria < 12,5 V ou Ping > 15 ms"| READONLY["📖 APENAS LEITURA / DIAGNÓSTICO<br/>Gravação continua travada"]
-    GATE -->|"🟢 GREEN<br/>0% perda · Ping ≤ 15 ms · Bateria firme"| AUDIT["🧪 Auditoria do Arquivo .bin<br/>Tamanho 2,0 MB · 62/62 Checksums · SHA-256"]
-    AUDIT -->|"❌ Falhou"| STOP2["⛔ ARQUIVO REJEITADO<br/>Nunca chega na ECU"]
-    AUDIT -->|"✅ 100% Íntegro"| HUMAN{"🙋 Confirmação Humana<br/>Você revisou e autorizou?"}
-    HUMAN -->|"Não"| CANCEL["🔒 Mantém travado em READ_ONLY"]
-    HUMAN -->|"Sim, autorizo!"| FLASH["✍️ Destrava -> Grava via PCMflash -> Retrava READ_ONLY"]
-    FLASH --> POST["🔄 Pós-Gravação<br/>Chave OFF 15s -> ON -> Conferir ID + 0 Erros (DTC)"]
-    POST --> DONE(["✅ Carro Pronto!"])
+    START(["Start"]) --> CHECK["Automated Pre-Flight<br/>100 pings, battery voltage, USB, license dongle, J2534 driver"]
+    CHECK --> GATE{"Gate Status"}
+    GATE -->|"RED<br/>Packet loss > 0% or VBATT < 12.1 V"| STOP1["Blocked<br/>Fix Wi-Fi or battery charger"]
+    GATE -->|"YELLOW<br/>VBATT < 12.5 V or p95 > 15 ms"| READONLY["Read / Diagnostics Only<br/>Write remains locked"]
+    GATE -->|"GREEN<br/>0% loss, p95 <= 15 ms, stable VBATT"| AUDIT["Binary Forensic Audit<br/>Exact 2.0 MB, 62/62 checksums, SHA-256"]
+    AUDIT -->|"Failed"| STOP2["File rejected before PCMflash opens it"]
+    AUDIT -->|"Passed"| HUMAN{"Manual Confirmation<br/>Did the operator approve?"}
+    HUMAN -->|"No"| CANCEL["Stay locked in READ_ONLY"]
+    HUMAN -->|"Yes"| FLASH["Unlock -> PCMflash Write -> Auto-relock READ_ONLY"]
+    FLASH --> POST["Post-Flash Check<br/>Ignition OFF 15s -> ON -> Verify ID/CVN and 0 DTCs"]
+    POST --> DONE(["Complete"])
+
+    style STOP1 fill:#7f1d1d,color:#ffffff,stroke:#ef4444
+    style STOP2 fill:#7f1d1d,color:#ffffff,stroke:#ef4444
+    style READONLY fill:#78350f,color:#ffffff,stroke:#f59e0b
+    style FLASH fill:#14532d,color:#ffffff,stroke:#22c55e
+    style DONE fill:#14532d,color:#ffffff,stroke:#22c55e
 ```
 
 ---
 
-## 🛠️ Resumo Rápido das Ferramentas Usadas
+## Hardware and software at a glance
 
-> 👉 Veja o catálogo completo com explicações visuais e o que acontece se cada peça falhar em **[docs/FERRAMENTAS_HARDWARE_SOFTWARE.md](./docs/FERRAMENTAS_HARDWARE_SOFTWARE.md)**.
+For full explanations of each component and why it is required, see [docs/HARDWARE_AND_SOFTWARE.md](./docs/HARDWARE_AND_SOFTWARE.md).
 
-### Ferramentas Físicas (Hardware)
-| Peça | Analogia Simples | Papel Exato |
+### Physical hardware
+
+| Component | Role |
+|---|---|
+| **Windows PC / Laptop** | Runs the ROTP Hub, 32-bit virtual J2534 driver, PCMflash, and the AI agent |
+| **USB License Dongle** | Hardware key that authorizes PCMflash on Windows |
+| **Tactrix OpenPort 2.0** | SAE J2534 interface translating USB to high-speed CAN (`500 kbps`) on the OBD-II port |
+| **Android Phone + USB-OTG Cable** | Sits in the car wired to the Tactrix, bridges over Wi-Fi, validates `CRC32`, and protects the session |
+| **Stabilized Battery Charger** | Holds vehicle voltage steady (`>= 12.5 V`, ideal `13.4–13.8 V`) during flashing |
+| **Private Local Wi-Fi** | Connects the phone inside the vehicle to the PC without running long USB cables |
+
+### Software components
+
+| Component | Runs on | Role |
 |---|---|---|
-| **💻 PC Windows** | Central de comando | Roda a IA, o Hub de segurança, o driver virtual e o PCMflash |
-| **🔑 Dongle USB** | Chave física de licença | Libera o funcionamento oficial do software PCMflash no PC |
-| **🔌 Tactrix OpenPort 2.0** | Tradutor de idiomas | Converte sinais USB em linguagem eletrônica do carro (`CAN 500 kbps`) |
-| **📱 Smartphone Android + Cabo OTG** | Rádio comunicador blindado | Fica no carro ligado ao Tactrix, mantém a conexão viva e protege contra falhas |
-| **🔋 Carregador / Fonte de Bateria** | Nobreak do carro | Garante energia constante (`≥ 12,5 V`) para o carro não apagar durante a escrita |
-| **📶 Wi-Fi Local Privado** | Ponte sem fio | Conecta o celular no carro ao PC sem precisar atravessar cabos longos |
-
-### Softwares
-| Software | Analogia Simples | Papel Exato |
-|---|---|---|
-| **🤖 Agente de IA + Skill** | Copiloto rigoroso | Segue o checklist, confere hashes/checksums e impede pular etapas |
-| **💾 PCMflash (Módulo 19)** | Gravador oficial | Conversa no protocolo criptografado da ECU e valida os checksums |
-| **🎛️ Controlador Win32 (`server/pcmflash_controller.py`)** | Braço robótico preciso | Opera os botões do PCMflash por código (sem cliques cegos) e tira prints de prova |
-| **🛰️ ROTP Hub (`server/tunnel_hub.py`)** | Porteiro com cadeado | Mantém a trava `READ_ONLY`, testa latência e recupera quedas curtas de Wi-Fi |
-| **🧩 Driver Virtual J2534 (`drivers/rotp_j2534_dll/`)** | Cabo USB invisível | Faz o PCMflash enxergar o Tactrix do celular como se estivesse no PC |
-| **📲 App Android `ROTP Cockpit` (`android-edge/`)** | Guarda-costas na borda | Checa `CRC32` de cada pacote, limpa a RAM e mantém a ECU acordada (`0x3E 0x80`) |
+| **Skill `ecu-safe-read-write`** | AI Agent | Enforces the read/audit/confirm/write checklist so steps cannot be skipped |
+| **PCMflash (Module 19)** | Windows | Handles ECU security access (*Seed/Key*), flashing, and `Verify&Fix CRC` |
+| **`server/pcmflash_controller.py`** | Windows (Python) | Audits `2.0 MB` binaries (`62/62` checksums, `SHA-256`) and drives PCMflash deterministically via Win32 |
+| **`server/tunnel_hub.py`** | Windows (Python) | Local hub: enforces `READ_ONLY` interlock, Pre-Flight gating, optional LAN token, and `12 s` Grace Window |
+| **`drivers/rotp_j2534_dll/`** | Windows (32-bit) | Virtual J2534 DLL that exposes the remote Tactrix to PCMflash as a local adapter |
+| **`android-edge/` (`ROTP Cockpit`)** | Android | Keeps USB-OTG and Wi-Fi alive with screen off, checks `CRC32`, zeroes RAM buffers, and sends `0x3E 0x80` keep-alives |
 
 ---
 
-## 📚 Documentação e Conteúdo do Repositório
+## Repository map
 
-| Documento / Pasta | Para Quem É | O Que Contém |
-|---|---|---|
-| **[README.md](./README.md)** *(você está aqui)* | **Leigos e iniciantes** | Explicação visual simplificada de como tudo funciona |
-| **[docs/FERRAMENTAS_HARDWARE_SOFTWARE.md](./docs/FERRAMENTAS_HARDWARE_SOFTWARE.md)** | **Todos** | Lista visual detalhada de cada ferramenta física e software + seu papel |
-| **[docs/GUIA_DETALHADO_LEITURA_GRAVACAO_IA.md](./docs/GUIA_DETALHADO_LEITURA_GRAVACAO_IA.md)** | **Técnicos e entusiastas** | Arquitetura em 6 camadas, protocolos CAN/UDS/CCP/J2534/ROTP, travas e passo a passo completo |
-| **[docs/PROTOCOL_SPEC_ROTP_V1.md](./docs/PROTOCOL_SPEC_ROTP_V1.md)** | **Desenvolvedores** | Especificação formal de frames, opcodes e segurança do protocolo ROTP v1.1 |
-| **[.agents/skills/ecu-safe-read-write/SKILL.md](./.agents/skills/ecu-safe-read-write/SKILL.md)** | **Agentes de IA** | **Skill pronta** para ensinar qualquer agente de IA compatível a executar leitura e gravação segura |
-| **[releases/v1.4/README.md](./releases/v1.4/README.md)** | **Usuários da ECU compatível** | Binário pronto `v1.4` (`2,0 MB`) + `SHA256SUMS.txt` + ficha de compatibilidade estrita |
-| **[SECURITY_AUDIT.md](./SECURITY_AUDIT.md)** | **Auditores e contribuidores** | Mapeamento dos 12 pontos de segurança e resultado da vistoria automatizada deste repositório |
+| Path | Description |
+|---|---|
+| [`docs/HARDWARE_AND_SOFTWARE.md`](./docs/HARDWARE_AND_SOFTWARE.md) | Visual guide explaining each physical tool and software layer |
+| [`docs/DETAILED_ARCHITECTURE_GUIDE.md`](./docs/DETAILED_ARCHITECTURE_GUIDE.md) | Deep-dive technical walkthrough of all 6 layers, protocols (`CAN`, `ISO-TP`, `CCP`, `UDS`, `J2534`, `ROTP`), and recovery procedures |
+| [`docs/COMPATIBLE_VEHICLES.md`](./docs/COMPATIBLE_VEHICLES.md) | Field-verified vehicles, untested vehicles that may work over J2534 OBD, and hardware limits |
+| [`docs/PROTOCOL_SPEC_ROTP_V1.md`](./docs/PROTOCOL_SPEC_ROTP_V1.md) | Binary framing, opcodes, and safety specification for ROTP v1.1 |
+| [`.agents/skills/ecu-safe-read-write/SKILL.md`](./.agents/skills/ecu-safe-read-write/SKILL.md) | Ready-to-use agent skill for safe ECU read/write workflows |
+| [`releases/v1.4/`](./releases/v1.4/README.md) | Ready-to-flash `v1.4` binary (`2.0 MB`), strict ECU compatibility table, and `SHA256SUMS.txt` |
+| [`SECURITY_AUDIT.md`](./SECURITY_AUDIT.md) | 12-point public-release security checklist and verification results |
 
 ---
 
-## ⚡ Como Testar Sem Risco Nenhum (Modo Simulador Virtual)
+## Vehicle compatibility summary
 
-Você **não precisa de carro, nem de cabo** para ver o sistema inteiro funcionando:
+- **Field-verified (tested end-to-end):** Hyundai Azera HG 3.0 V6 (`G6DE` · Bosch/Kefico `ME(G)17.9.2` · `TC1767` `2.0 MB` · PCMflash Module `[19]`).
+- **Untested, potentially compatible over OBD J2534:** selected Hyundai/Kia (`ME17.9.x`, `SIM2K`), Honda/Acura (Keihin), Toyota/Lexus (Denso CAN), Mitsubishi (`MH8xxx`), Subaru (Denso/Hitachi), Ford (`EMS22xx`/`MED17`), Mazda (`SkyActiv-G`), Nissan/Infiniti (Hitachi), and OBD-capable VW/Audi (`MED17`/`SIMOS`).
+- **Not supported by Tactrix OBD:** ECUs requiring `GPT1/GPT2` bench signals or boot recovery (e.g., locked `EDC17`/`MED17`/`MD1`/`MG1`), which require a dedicated bench adapter such as Scanmatik SM2 Pro.
+
+See [docs/COMPATIBLE_VEHICLES.md](./docs/COMPATIBLE_VEHICLES.md) for full details and caveats.
+
+---
+
+## Try it locally without a car (virtual simulator)
+
+You can run the full test suite on a Windows or Linux machine with no vehicle or cables connected:
 
 ```powershell
-# 1. Instalar dependências Python
+# 1. Install Python dependencies
 pip install -r requirements.txt
 
-# 2. Rodar a bateria automatizada de segurança (trava READ_ONLY, Escudo CRC32, queda de Wi-Fi simulada e auditoria 2,0 MB)
+# 2. Run resilience & safety tests (READ_ONLY lock, CRC32 shield, 1.6s Wi-Fi drop recovery, 2.0 MB vs 1.5 MB gate)
 python tests\test_rotp_v11_resilience.py
 
-# 3. Rodar a simulação completa de 8 etapas (ECU virtual + Keep-Alive 0x3E)
+# 3. Run full 8-stage end-to-end workflow against the virtual ECU
 python tests\test_full_remap_workflow.py
 
-# 4. Rodar a vistoria automatizada de segurança do repositório
+# 4. Run the 12-point repository security audit
 python scripts\security_audit.py
 ```
 
 ---
 
-> [!IMPORTANT]
-> **Escopo e Transparência:** Este repositório publica exclusivamente o **código de comunicação/leitura/gravação**, a **Skill de IA**, a **documentação educacional** e a **release binária pronta `v1.4`**. Nenhuma informação sobre engenharia reversa ou criação de mapas está contida aqui.
-
 > [!WARNING]
-> **Aviso de Responsabilidade:** Reprogramar uma ECU automotiva envolve risco real de travamento eletrônico se houver queda de energia, incompatibilidade de Hardware/Software ou interrupção durante a escrita. Sempre faça backup completo (`Read`) antes de qualquer alteração e utilize carregador estabilizado. Leia o arquivo [LICENSE](./LICENSE).
+> **Disclaimer:** Reprogramming an automotive ECU carries a real risk of bricking the module if power drops, if an incompatible file is flashed, or if communication is interrupted mid-write. Always read and store a full original backup before writing anything, and keep a stabilized battery charger attached. See [LICENSE](./LICENSE).

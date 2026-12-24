@@ -378,7 +378,7 @@ public final class MainActivity extends Activity implements RotpForegroundServic
         roadCard.setPadding(dp(12), dp(10), dp(12), dp(12));
         root.addView(roadCard, lpCard);
 
-        btnRoadTest = makeBtn("🚗 TESTE DE RUA OFFLINE (LOG CSV + ALERTAS): OFF", 0xFF059669, Color.WHITE, v -> {
+        btnRoadTest = makeBtn("TESTE DE RUA OFFLINE (LOG CSV + ALERTAS): OFF", 0xFF059669, Color.WHITE, v -> {
             if (service == null) return;
             if (service.isRoadTestActive()) {
                 service.stopRoadTest();
@@ -563,7 +563,7 @@ public final class MainActivity extends Activity implements RotpForegroundServic
         JSONObject pf = st.optJSONObject("preflight");
         String rttStr = pf != null ? String.valueOf(pf.opt("rtt_p95_ms")) : "?";
 
-        String summary = (isSim ? "[MODO SIMULADOR SEGURO — ECU VIRTUAL]\n\n" : "⚠️ GRAVAÇÃO REAL NA ECU ME(G)17.9.2 ⚠️\n\n")
+        String summary = (isSim ? "[MODO SIMULADOR SEGURO — ECU VIRTUAL]\n\n" : "[WARN] GRAVAÇÃO REAL NA ECU ME(G)17.9.2 [WARN]\n\n")
                 + "• Mapa: " + bin.optString("label") + "\n"
                 + "• Arquivo: " + bin.optString("filename") + "\n"
                 + "• Tamanho: " + bin.optInt("size_bytes") + " bytes (2.0 MB)\n"
@@ -628,8 +628,8 @@ public final class MainActivity extends Activity implements RotpForegroundServic
         RoadTestLogger rl = service.getRoadLogger();
         boolean roadOn = service.isRoadTestActive();
         btnRoadTest.setText(roadOn
-                ? "🛑 PARAR TESTE DE RUA (GRAVANDO CSV + ALERTAS)"
-                : "🚗 INICIAR TESTE DE RUA OFFLINE (LOG + ALERTAS)");
+                ? "[CRITICAL] PARAR TESTE DE RUA (GRAVANDO CSV + ALERTAS)"
+                : "INICIAR TESTE DE RUA OFFLINE (LOG + ALERTAS)");
         btnRoadTest.setBackground(roundedBg(roadOn ? 0xFFDC2626 : 0xFF059669, 0x33FFFFFF, 10));
         if (rl != null && (roadOn || rl.sampleCount > 0)) {
             txtRoadLive.setText(rl.liveSummary + "\nCSV: " + rl.currentCsvName);

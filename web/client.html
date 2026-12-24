@@ -178,9 +178,9 @@
         </div>
         <div class="big-metric" id="fwDisplay">—</div>
         <div class="sub-metric" id="usbSubText">Clique abaixo e selecione "OpenPort 2.0"</div>
-        <button class="btn-primary" id="btnConnectUsb">🔌 Conectar Cabo Tactrix USB</button>
+        <button class="btn-primary" id="btnConnectUsb">Conectar Cabo Tactrix USB</button>
         <button class="btn-primary" id="btnSimulateEcu" style="background: linear-gradient(135deg, #00e676, #00bfa5); margin-top: 8px;">
-          🧪 Simular Cabo Tactrix + ECU Bosch ME17.9.2
+          Simular Cabo Tactrix + ECU Bosch ME17.9.2
         </button>
       </div>
 
@@ -206,7 +206,7 @@
         <div class="big-metric" id="vbattDisplay">12.60 V</div>
         <div class="sub-metric" id="canStatsDisplay">TX: 0 frames | RX: 0 frames (0 KB)</div>
         <div class="sub-metric" id="flashShieldDisplay" style="margin-top:6px; color:var(--accent);">
-          🛡️ Blocos Flash Verificados (CRC32 + RAM Zero): 0
+          Blocos Flash Verificados (CRC32 + RAM Zero): 0
         </div>
       </div>
     </div>
@@ -237,7 +237,7 @@
         document.getElementById("usbStatusText").textContent = "Tactrix OpenPort 2.0 Conectado";
         document.getElementById("fwDisplay").textContent = `FW ${ev.detail.fwVersion}`;
         document.getElementById("usbSubText").textContent = "Canal USB CDC-ACM local (<1ms) pronto";
-        document.getElementById("btnConnectUsb").textContent = "✅ Cabo Tactrix Conectado na USB";
+        document.getElementById("btnConnectUsb").textContent = "[OK] Cabo Tactrix Conectado na USB";
         addLog(`Cabo Tactrix OpenPort 2.0 inicializado via WebSerial (FW: ${ev.detail.fwVersion})`, "#00e676");
         sendTelemetry();
       } else if (ev.type === "usb_disconnected") {
@@ -262,7 +262,7 @@
       document.getElementById("canStatsDisplay").textContent =
         `TX: ${driver.stats.txFrames} frames | RX: ${driver.stats.rxFrames} frames (${kb} KB)`;
       document.getElementById("flashShieldDisplay").textContent =
-        `🛡️ Blocos Flash Verificados (CRC32 + RAM Zero): ${driver.stats.flashBlocksVerified} | Keep-Alives 0x3E: ${driver.stats.keepAlivesInjected}`;
+        `Blocos Flash Verificados (CRC32 + RAM Zero): ${driver.stats.flashBlocksVerified} | Keep-Alives 0x3E: ${driver.stats.keepAlivesInjected}`;
       const v = (driver.vbattMv / 1000).toFixed(2);
       document.getElementById("vbattDisplay").textContent = `${v} V`;
       document.getElementById("vbattPill").className = driver.vbattMv >= 11800 ? "status-pill ok" : "status-pill err";
@@ -279,7 +279,7 @@
     document.getElementById("btnSimulateEcu").addEventListener("click", async () => {
       try {
         await driver.enableVirtualEcuSimulator();
-        document.getElementById("btnSimulateEcu").textContent = "✅ Simulador ECU Bosch ME17.9.2 Ativo";
+        document.getElementById("btnSimulateEcu").textContent = "[OK] Simulador ECU Bosch ME17.9.2 Ativo";
       } catch (err) {
         addLog(`Erro ao iniciar simulador: ${err.message}`, "#ff5252");
       }

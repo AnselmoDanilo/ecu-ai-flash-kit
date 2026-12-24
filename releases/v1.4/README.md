@@ -1,58 +1,58 @@
-# Release `v1.4` — Mapa ECU (`2,0 MB` PFLASH)
+# Release `v1.4` — ECU Binary (`2.0 MB` PFLASH)
 
 > [!CAUTION]
-> **LEIA ANTES DE GRAVAR:** Este arquivo é destinado **exclusivamente** a ECUs com identificação de Hardware, Software e Calibração **100% idênticas** às listadas abaixo. Gravar em uma ECU diferente pode travar o módulo permanentemente.
-> **Sempre faça backup completo (`Read`) da sua ECU original antes de qualquer escrita.**
+> **READ BEFORE FLASHING:** This image is intended **exclusively** for ECUs whose Hardware ID, Software Version, and Calibration ID match the table below **100% identically**. Flashing it onto a different ECU can permanently brick the controller.
+> **Always take a full `Read` backup of your original ECU before writing.**
 
 ---
 
-## Ficha Técnica & Compatibilidade Obrigatória
+## Strict Compatibility Matrix
 
-| Campo | Valor Exigido (Verifique no `Identification`) |
+| Field | Required Value (Confirm via `Identification`) |
 |---|---|
-| **Veículo / Motor** | Hyundai Azera HG 3.0 V6 (`G6DE` · Aspirado MPI) |
+| **Vehicle / Engine** | Hyundai Azera HG 3.0 V6 (`G6DE` · Naturally Aspirated MPI) |
 | **ECU** | Bosch / Kefico `ME(G)17.9.2` (`TC1767`) |
 | **Hardware ID** | `17920002` |
 | **SW Version** | `GHG-BB0DQSB0C000` |
 | **Calibration ID** | `1792ECAA` |
-| **Combustível Alvo** | Gasolina Brasileira Comum / Aditivada (`E32`) de boa procedência |
-| **Tamanho Físico Exato** | `2.097.152 bytes` (`2,0 MB` PFLASH completa `TC1767`) |
-| **Integridade de Checksums** | `62/62` blocos `sum16` validados + verificação automática `Verify&Fix CRC` |
-| **Proteção de Leitura/Escrita** | `TPROT_V10` (requer ferramenta compatível com cálculo/validação de CRC) |
+| **Target Fuel** | Brazilian Regular / Additive Gasoline (`E32`, reliable fuel station) |
+| **Exact Physical Size** | `2,097,152 bytes` (Full `2.0 MB` `TC1767` PFLASH container) |
+| **Checksum Integrity** | `62/62` `sum16` blocks verified + `Verify&Fix CRC` enabled |
+| **Tuning Protection** | `TPROT_V10` (requires flash tool with CRC verification support) |
 
 ---
 
-## Verificação Criptográfica (`SHA-256`)
+## Cryptographic Verification (`SHA-256`)
 
-| Arquivo | Tamanho | `SHA-256` |
+| File | Size | `SHA-256` |
 |---|---:|---|
-| `Hyundai_Azera_HG_3.0_V6_ME17.9.2_E32_v1.4_2MB.bin` | `2.097.152 B` | `24096d97debcbe117f50c74960e2806d0f38d239d8daa1b4e502d924f4e2cff2` |
+| `Hyundai_Azera_HG_3.0_V6_ME17.9.2_E32_v1.4_2MB.bin` | `2,097,152 B` | `24096d97debcbe117f50c74960e2806d0f38d239d8daa1b4e502d924f4e2cff2` |
 
-Para conferir o arquivo no Windows (PowerShell) antes de gravar:
+Verify on Windows (PowerShell) before flashing:
 
 ```powershell
 Get-FileHash -Algorithm SHA256 .\Hyundai_Azera_HG_3.0_V6_ME17.9.2_E32_v1.4_2MB.bin
 ```
 
-O hash exibido deve coincidir **caractere por caractere** com `SHA256SUMS.txt`.
+The output hash must match `SHA256SUMS.txt` character for character.
 
 ---
 
-## Características Gerais da Versão `v1.4`
+## Release Overview
 
-- Calibração focada em **eficiência, correção ar/combustível para gasolina `E32` brasileira** e operação limpa contra detonação mesmo sob temperatura elevada de admissão.
-- **Todas as proteções de segurança de fábrica preservadas** (detecção de detonação, proteção térmica de motor e catalisador, limites de torque de transmissão automática e limites mecânicos OEM).
-- **Zero dados pessoais ou específicos de chassi:** a imagem PFLASH de `2,0 MB` não contém número de chassi (`VIN`) nem chaves do imobilizador (que ficam armazenados separadamente na EEPROM/DFLASH da ECU).
+- Focused on efficiency, clean fuel adaptation for Brazilian `E32` gasoline, and knock-free operation under elevated intake temperatures.
+- All factory hardware safety protections remain active (knock control, coolant/catalyst thermal protection, automatic transmission torque limits, and mechanical limits).
+- Contains zero vehicle-specific or personal data: the `2.0 MB` PFLASH image stores no VIN and no immobilizer keys (those reside in separate EEPROM/DFLASH memory).
 
 ---
 
-## Pré-Requisitos Obrigatórios para Gravação
+## Mandatory Pre-Flash Checklist
 
-1. Carregador/fonte automotiva estabilizada conectada à bateria (`VBATT ≥ 12,50 V`, ideal `13,4–13,8 V`).
-2. Chave na posição **Ignição ON / Motor DESLIGADO** (consumidores desligados: faróis, ar-condicionado, multimídia).
-3. **Backup completo (`Read`)** da ECU original salvo e validado antes da escrita.
-4. No **PCMflash**: selecionar **Módulo `[19]` (`Kia/Hyundai: 1.6L, 2.0L, 3.0L ME17.9.2/ME(D)(G)17.9.8`)** com a opção **`Verify&Fix CRC` ATIVADA**.
-5. Após concluir a escrita: desligar a ignição (**OFF**) por **15 segundos**, religar (**ON**), confirmar `Identification` e verificar **`0` DTCs** antes da primeira partida.
+1. Stabilized automotive battery charger attached (`VBATT >= 12.50 V`, ideal `13.4–13.8 V`).
+2. Ignition **`ON`**, engine **`OFF`** (headlights, A/C, and accessories switched off).
+3. Full original **`Read` backup** saved and verified beforehand.
+4. In **PCMflash**: select **Module `[19]` (`Kia/Hyundai: 1.6L, 2.0L, 3.0L ME17.9.2/ME(D)(G)17.9.8`)** with **`Verify&Fix CRC` CHECKED**.
+5. After write completes: turn ignition **`OFF`** for **15 seconds**, turn **`ON`**, verify `Identification` and **`0` DTCs** before starting the engine.
 
 > [!NOTE]
-> Este repositório documenta exclusivamente o **processo de leitura, auditoria e gravação segura** e disponibiliza este binário pronto. Nenhuma ferramenta ou metodologia de engenharia reversa ou construção interna de calibrações é incluída aqui.
+> This repository publishes only the safe reading/writing toolchain and this ready-to-flash binary. No reverse-engineering tools or calibration-creation methods are included.

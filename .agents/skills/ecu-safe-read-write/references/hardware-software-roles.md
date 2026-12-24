@@ -1,24 +1,24 @@
-# Referência Rápida — Papéis de Hardware e Software
+# Hardware and Software Roles Reference
 
-## Hardware Físico
+## Physical Hardware
 
-| Equipamento | Papel no Processo | Observação de Segurança |
+| Equipment | Role | Safety Note |
 |---|---|---|
-| **PC / Notebook Windows** | Executa o **Agente de IA**, o **ROTP Hub**, o **Driver J2534** e o **PCMflash** | Preferir cabo Ethernet ou Wi-Fi 5 GHz estável; não deixar entrar em suspensão |
-| **Dongle USB de Licença** | Autentica o software `PCMflash` no PC Windows | Plugado diretamente em porta USB do PC |
-| **Smartphone Android (USB Host / OTG)** | Ponte de borda ao lado do carro (`ROTP Cockpit`): mantém USB ativo, valida `CRC32` e injeta `TesterPresent` | Ativar "Sem Sleep" / exceção de bateria |
-| **Cabo Adaptador USB-OTG** | Conecta fisicamente o smartphone Android à interface J2534 | Usar cabo firme, sem folga nos conectores |
-| **Interface J2534 (`Tactrix OpenPort 2.0`)** | Traduz USB para barramento automotivo **CAN 500 kbps / ISO 15765** na porta OBD-II | Compatível com leitura/escrita **OBD** (Módulo `[19]`); **não** suporta modo *Bench* com sinais GPT |
-| **Carregador / Fonte Automotiva Estabilizada** | Mantém tensão da bateria firme (`≥ 12,5 V`, ideal `13,4–13,8 V`) durante toda a escrita | **Obrigatório** para `Write` (queda de tensão pode corromper Flash) |
-| **Rede Wi-Fi Privada / Hotspot Local** | Liga o smartphone dentro do carro ao PC com latência `< 15 ms` e `0%` perda | Usar rede privada + `ROTP_AUTH_TOKEN` |
+| **Windows PC / Laptop** | Runs AI agent, ROTP Hub, 32-bit J2534 driver, and PCMflash | Use AC power, disable sleep, prefer Ethernet or 5 GHz Wi-Fi |
+| **USB License Dongle** | Hardware key licensing PCMflash on Windows | Must remain plugged directly into the PC |
+| **Android Phone (USB Host / OTG)** | Vehicle edge bridge (`ROTP Cockpit`): holds USB link, checks `CRC32`, injects `TesterPresent` | Disable battery optimization / Doze for the app |
+| **USB-OTG Adapter Cable** | Connects the Android phone to the J2534 interface | Use a tight, reliable connector |
+| **Tactrix OpenPort 2.0 (J2534)** | Bridges USB to high-speed CAN (`500 kbps`) / ISO 15765 on OBD-II | Supports OBD flashing (Module `[19]`); no GPT bench pins |
+| **Stabilized Battery Charger** | Maintains `>= 12.5 V` (`13.4–13.8 V` ideal) throughout flashing | Mandatory for `Write` |
+| **Private Local Wi-Fi / Hotspot** | Connects vehicle edge phone to PC (`p95 <= 15 ms`, `0%` loss) | Use private network + `ROTP_AUTH_TOKEN` |
 
-## Softwares & Componentes
+## Software Stack
 
-| Software | Onde Roda | Papel Exato |
+| Component | Location | Exact Role |
 |---|---|---|
-| **Agente de IA + Skill `ecu-safe-read-write`** | PC Windows | Orquestra verificações, lê relatórios técnicos, exige os 4 Gates e impede erros humanos |
-| **PCMflash (Módulo `[19]`)** | PC Windows | Software de gravação automotiva: negocia segurança (*Seed/Key*) com a ECU, transfere blocos e valida `Verify&Fix CRC` |
-| **Controlador Win32 (`server/pcmflash_controller.py`)** | PC Windows | Opera o PCMflash de forma determinística (sem cliques cegos), audita o `.bin` de `2,0 MB` e salva evidências/screenshots |
-| **ROTP Hub v1.1 (`server/tunnel_hub.py`)** | PC Windows | Servidor central: aplica trava `READ_ONLY`, gerencia *Grace Window* (`12 s`), emite `tunnel_health_cert.json` e protege `/j2534` em `127.0.0.1` |
-| **Driver Virtual J2534 (`ROTPPhoneJ2534.dll`)** | PC Windows (32-bit) | Faz o PCMflash enxergar o Tactrix conectado ao smartphone como se estivesse plugado diretamente no PC |
-| **App Android `ROTP Cockpit` (`android-edge/`)** | Smartphone Android | Mantém a comunicação USB-OTG estável mesmo com tela apagada, valida `CRC32` de cada bloco, zera RAM e envia `TesterPresent (0x3E 0x80)` autônomo |
+| **AI Agent + `ecu-safe-read-write` Skill** | Windows PC | Runs checks, audits reports, enforces all 4 gates, prevents skipped steps |
+| **PCMflash (Module `[19]`)** | Windows PC | Handles ECU *Seed/Key*, sector erase, transfer, and `Verify&Fix CRC` |
+| **Win32 Controller (`server/pcmflash_controller.py`)** | Windows PC | Audits `2.0 MB` binary, drives PCMflash controls deterministically, saves screenshots |
+| **ROTP Hub v1.1 (`server/tunnel_hub.py`)** | Windows PC | Enforces `READ_ONLY` lock, `12 s` Grace Window, `tunnel_health_cert.json`, and loopback-only `/j2534` |
+| **Virtual J2534 DLL (`ROTPPhoneJ2534.dll`)** | Windows PC (32-bit) | Exposes the remote Tactrix as a local SAE J2534-1 adapter to PCMflash |
+| **Android Edge App (`android-edge/`)** | Android Phone | Holds USB-OTG awake with screen off, checks `CRC32`, zeroes RAM, sends `0x3E 0x80` keep-alives |

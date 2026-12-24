@@ -170,7 +170,7 @@ public final class RoadTestLogger {
         File csvFile = new File(dir, calTag + "_" + stamp + ".csv");
         currentCsvName = csvFile.getName();
 
-        cb.onLog("🚗 Modo Teste de Rua 7-Pilares INICIADO (USB-OTG + C-CAN 50Hz) -> " + currentCsvName);
+        cb.onLog("Modo Teste de Rua 7-Pilares INICIADO (USB-OTG + C-CAN 50Hz) -> " + currentCsvName);
         boolean channelOpen = false;
         BufferedWriter bw = null;
 
@@ -180,7 +180,7 @@ public final class RoadTestLogger {
                 Thread.sleep(250);
             }
             if (!driver.isOpen()) {
-                cb.onLog("⚠️ Tactrix USB-OTG não aberto — aguardando conexão USB...");
+                cb.onLog("[WARN] Tactrix USB-OTG não aberto — aguardando conexão USB...");
             }
 
             bw = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(csvFile), StandardCharsets.UTF_8));
@@ -235,13 +235,13 @@ public final class RoadTestLogger {
                         dtcsPending = readDtcs(0x7E0, 0x7E8, 0x07);
                         dtcsPermanent = readDtcs(0x7E0, 0x7E8, 0x0A);
                         tcuDtcs = readTcuDtcs();
-                        cb.onLog("✅ CAN 500k + C-CAN 50Hz aberto! CVN=" + (cvn.isEmpty() ? "?" : cvn)
+                        cb.onLog("[OK] CAN 500k + C-CAN 50Hz aberto! CVN=" + (cvn.isEmpty() ? "?" : cvn)
                                 + " | DTC ECU=" + (dtcsActive.size() + dtcsPending.size())
                                 + " | DTC TCU=" + tcuDtcs.size());
                         if (!startNotified) {
                             startNotified = true;
                             postSafetyAlert(
-                                    "🚗 Log Teste de Rua 7-Pilares ATIVO (Offline)",
+                                    "Log Teste de Rua 7-Pilares ATIVO (Offline)",
                                     "Gravando " + calDisplayName + " (CVN " + (cvn.isEmpty() ? "?" : cvn)
                                             + ") em " + currentCsvName + " com C-CAN 50Hz + alertas offline!",
                                     false,
@@ -249,7 +249,7 @@ public final class RoadTestLogger {
                             );
                         }
                     } else {
-                        cb.onLog("⚠️ Tentando abrir CAN 500k no Tactrix...");
+                        cb.onLog("[WARN] Tentando abrir CAN 500k no Tactrix...");
                         Thread.sleep(1000);
                         continue;
                     }
@@ -382,26 +382,26 @@ public final class RoadTestLogger {
                     String joined = joinList(new ArrayList<>(merged));
                     status = "CRIT_DTC:" + joined;
                     fireAlert(cooldowns, "crit_dtc", true,
-                            "🛑 PARE O CARRO — DTC CRÍTICO!",
+                            "[CRITICAL] PARE O CARRO — DTC CRÍTICO!",
                             "Falha ECU/TCU: " + joined + ". Encoste e desligue o motor!");
                 } else if (!allDtcs.isEmpty()) {
                     status = "WARN_DTC:" + joinList(new ArrayList<>(allDtcs));
                     fireAlert(cooldowns, "warn_dtc", false,
-                            "⚠️ Aviso ECU — DTC detectado",
+                            "[WARN] Aviso ECU — DTC detectado",
                             "Código(s): " + joinList(new ArrayList<>(allDtcs)) + " · RPM " + Math.round(rpm));
                 }
 
                 if (etcLimp == 1) {
                     status = "CRIT_ETC_LIMP";
                     fireAlert(cooldowns, "crit_etc_limp", true,
-                            "🛑 PARE — LIMP MODE BORBOLETA (ETC)!",
+                            "[CRITICAL] PARE — LIMP MODE BORBOLETA (ETC)!",
                             "Flag CF_Ems_EtcLimpMod ativada pela ECU! Encoste com segurança.");
                 }
 
                 if (fTcu > 0) {
                     status = "CRIT_TCU_FAULT:" + fTcu;
                     fireAlert(cooldowns, "crit_tcu_fault", true,
-                            "🛑 PARE — FALHA NO CÂMBIO A6LF1!",
+                            "[CRITICAL] PARE — FALHA NO CÂMBIO A6LF1!",
                             "Flag F_TCU=" + fTcu + " detectada na rede C-CAN!");
                 }
 
@@ -409,33 +409,33 @@ public final class RoadTestLogger {
                 if (ect != null && ect >= 106) {
                     status = "CRIT_ECT:" + ect + "C";
                     fireAlert(cooldowns, "crit_ect", true,
-                            "🛑 PARE O CARRO — SUPERAQUECIMENTO!",
+                            "[CRITICAL] PARE O CARRO — SUPERAQUECIMENTO!",
                             "ECT atingiu " + ect + "°C (>= 106°C)! Encoste e desligue o motor!");
                 } else if (ect != null && ect >= 101) {
                     fireAlert(cooldowns, "warn_ect", false,
-                            "⚠️ Aviso Azera — ECT Alta",
+                            "[WARN] Aviso Azera — ECT Alta",
                             "Água em " + ect + "°C. Evite carga forte.");
                 }
 
                 if (catTempC != null && catTempC >= 985.0) {
                     status = String.format(Locale.US, "CRIT_CAT:%.0fC", catTempC);
                     fireAlert(cooldowns, "crit_cat", true,
-                            "🛑 ALIVIE — CATALISADOR SUPERAQUECIDO!",
+                            "[CRITICAL] ALIVIE — CATALISADOR SUPERAQUECIDO!",
                             String.format(Locale.US, "Cat Temp em %.0f°C (>= 985°C)! Tire o pé!", catTempC));
                 } else if (catTempC != null && catTempC >= 965.0) {
                     fireAlert(cooldowns, "warn_cat", false,
-                            "⚠️ Cat Temp Elevada",
+                            "[WARN] Cat Temp Elevada",
                             String.format(Locale.US, "Catalisador em %.0f°C.", catTempC));
                 }
 
                 if (atfC != null && atfC >= 118.0) {
                     status = String.format(Locale.US, "CRIT_ATF:%.0fC", atfC);
                     fireAlert(cooldowns, "crit_atf", true,
-                            "🛑 PARE — CÂMBIO A6LF1 SUPERAQUECIDO!",
+                            "[CRITICAL] PARE — CÂMBIO A6LF1 SUPERAQUECIDO!",
                             String.format(Locale.US, "ATF atingiu %.0f°C (>= 118°C)!", atfC));
                 } else if (atfC != null && atfC >= 108.0) {
                     fireAlert(cooldowns, "warn_atf", false,
-                            "⚠️ Temperatura ATF Alta",
+                            "[WARN] Temperatura ATF Alta",
                             String.format(Locale.US, "Fluido do câmbio A6LF1 em %.0f°C.", atfC));
                 }
 
@@ -447,7 +447,7 @@ public final class RoadTestLogger {
                         if (now - lowVoltSince >= 6000) {
                             status = String.format(Locale.US, "CRIT_VBATT:%.2fV", vbatt);
                             fireAlert(cooldowns, "crit_vbatt", true,
-                                    "🛑 PARE O CARRO — TENSÃO ANORMAL!",
+                                    "[CRITICAL] PARE O CARRO — TENSÃO ANORMAL!",
                                     String.format(Locale.US, "Tensão em %.2f V com motor ligado!", vbatt));
                         }
                     } else {
@@ -459,7 +459,7 @@ public final class RoadTestLogger {
                         if (now - highIdleSince >= 6000) {
                             status = "CRIT_IDLE:" + Math.round(rpm);
                             fireAlert(cooldowns, "crit_idle", true,
-                                    "🛑 PARE O CARRO — LENTA DISPARADA!",
+                                    "[CRITICAL] PARE O CARRO — LENTA DISPARADA!",
                                     String.format(Locale.US, "RPM %.0f parado com TPS %.1f%%!", rpm, tps));
                         }
                     } else {
@@ -477,7 +477,7 @@ public final class RoadTestLogger {
                             status = String.format(Locale.US, "CRIT_WOT_LEAN:%.2f/%.2fV",
                                     o2_1 != null ? o2_1 : 0.0, o2_2 != null ? o2_2 : 0.0);
                             fireAlert(cooldowns, "crit_wot_lean", true,
-                                    "🛑 TIRE O PÉ — MISTURA POBRE EM WOT!",
+                                    "[CRITICAL] TIRE O PÉ — MISTURA POBRE EM WOT!",
                                     String.format(Locale.US, "O2 baixa a %.0f RPM (λ=%.2f): B1=%.2fV B2=%.2fV!",
                                             rpm, lamCmd, o2_1 != null ? o2_1 : 0.0, o2_2 != null ? o2_2 : 0.0));
                         }
@@ -495,7 +495,7 @@ public final class RoadTestLogger {
                             if (now - knockBadSince >= 2000) {
                                 status = String.format(Locale.US, "CRIT_KNOCK_IGN:%.1f", ign);
                                 fireAlert(cooldowns, "crit_knock", true,
-                                        "🛑 ALIVIE — RETARDO SEVERO DE IGNIÇÃO!",
+                                        "[CRITICAL] ALIVIE — RETARDO SEVERO DE IGNIÇÃO!",
                                         String.format(Locale.US, "Ponto caiu para %.1f° a %.0f RPM / %.0f%% rl (fora de troca).", ign, rpm, effRl));
                             }
                         } else if (ign < warnFloor) {
@@ -503,7 +503,7 @@ public final class RoadTestLogger {
                             if (now - knockBadSince >= 2000) {
                                 status = String.format(Locale.US, "WARN_KNOCK_IGN:%.1f", ign);
                                 fireAlert(cooldowns, "warn_knock", false,
-                                        "⚠️ Possível Knock Retard em WOT",
+                                        "[WARN] Possível Knock Retard em WOT",
                                         String.format(Locale.US, "Ponto em %.1f° a %.0f RPM / ECT %s°C / IAT %s°C.", ign, rpm, String.valueOf(ect), String.valueOf(iat)));
                             }
                         } else {
@@ -524,7 +524,7 @@ public final class RoadTestLogger {
                             if (now - trimBadSince >= 10000) {
                                 status = String.format(Locale.US, "CRIT_TRIM:%.1f/%.1f", tot1, tot2);
                                 fireAlert(cooldowns, "crit_trim", true,
-                                        "🛑 PARE O CARRO — MISTURA FORA DO PADRÃO!",
+                                        "[CRITICAL] PARE O CARRO — MISTURA FORA DO PADRÃO!",
                                         String.format(Locale.US, "Trims extremos! B1=%+.1f%% | B2=%+.1f%%.", tot1, tot2));
                             }
                         } else {
@@ -536,7 +536,7 @@ public final class RoadTestLogger {
                             if (now - bankImbSince >= 10000) {
                                 status = String.format(Locale.US, "CRIT_BANK_IMB:%.1f", tot1 - tot2);
                                 fireAlert(cooldowns, "crit_imb", true,
-                                        "🛑 PARE O CARRO — DESBALANCEAMENTO B1/B2!",
+                                        "[CRITICAL] PARE O CARRO — DESBALANCEAMENTO B1/B2!",
                                         String.format(Locale.US, "Diferença >10%% entre bancos! B1=%+.1f%% vs B2=%+.1f%%.", tot1, tot2));
                             }
                         } else {
@@ -614,7 +614,7 @@ public final class RoadTestLogger {
 
                 if (now - lastNotifMs >= 1500) {
                     lastNotifMs = now;
-                    cb.onStatusNotification("🚗 " + liveSummary);
+                    cb.onStatusNotification("" + liveSummary);
                     cb.onUiUpdate();
                 }
 
@@ -634,7 +634,7 @@ public final class RoadTestLogger {
                 } catch (Exception ignored) {}
             }
             active = false;
-            cb.onLog("🏁 Teste de Rua encerrado — " + sampleCount + " amostras (C-CAN " + canState.passiveFrameCount + " frames) em " + currentCsvName);
+            cb.onLog("Teste de Rua encerrado — " + sampleCount + " amostras (C-CAN " + canState.passiveFrameCount + " frames) em " + currentCsvName);
             cb.onUiUpdate();
         }
     }

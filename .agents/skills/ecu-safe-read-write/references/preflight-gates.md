@@ -1,34 +1,34 @@
-# Critérios Determinísticos dos 4 Gates de Segurança (`Pre-Flight`)
+# Deterministic Pre-Flight Safety Gates
 
-Este documento detalha os parâmetros verificados automaticamente pelo **ROTP Hub v1.1** (`server/tunnel_hub.py`) e pelo **Controlador PCMflash** (`server/pcmflash_controller.py`) antes de liberar qualquer escrita na ECU.
+Exact criteria evaluated by `server/tunnel_hub.py` and `server/pcmflash_controller.py` before permitting an ECU write.
 
-## Gate 1 — Saúde do Túnel (`logs/tunnel_health_cert.json`)
+## Gate 1 — Tunnel Health Certificate (`logs/tunnel_health_cert.json`)
 
-| Status | Condições Exigidas | Operações Liberadas |
+| Status | Requirements | Permitted Operations |
 |---|---|---|
-| **`GREEN`** | WebSocket ativo + Tactrix USB aberto + `0%` perda em 100 pings + `RTT p95 ≤ 15 ms` + `jitter ≤ 5 ms` + `VBATT ≥ 12,50 V` (alerta amarelo `< 12,25 V`) + Dongle USB presente + Driver J2534 registrado | Identificação, Leitura (`Read`), DTC e **Escrita (`Write`)** |
-| **`SIM_GREEN`** | Modo Simulador Virtual ativo + `0%` perda | Testes completos ponta a ponta em ECU virtual (sem risco físico) |
-| **`YELLOW`** | `VBATT` entre `12,10–12,49 V`, ou `RTT p95` entre `15–35 ms`, ou `jitter > 5 ms`, ou Pre-Flight expirado (`> 5 min`), ou dongle/driver pendente | Somente **Leitura / Diagnóstico** (`Write` **bloqueado**) |
-| **`RED`** | Perda de pacotes `> 0%`, `RTT p95 > 35 ms`, `VBATT < 12,10 V`, USB desconectado ou WebSocket offline | **Tudo bloqueado** até corrigir rede/energia |
+| **`GREEN`** | WebSocket live + Tactrix USB open + `0%` loss over 100 pings + `p95 RTT <= 15 ms` + `jitter <= 5 ms` + `VBATT >= 12.50 V` (yellow warning `< 12.25 V`) + USB license dongle OK + J2534 driver registered | Identify, Read, DTC, and **Write** |
+| **`SIM_GREEN`** | Virtual ECU simulator active + `0%` loss | Risk-free end-to-end simulation |
+| **`YELLOW`** | `VBATT` `12.10–12.49 V`, or `p95 RTT` `15–35 ms`, or `jitter > 5 ms`, or stale Pre-Flight (`> 5 min`), or missing dongle/driver | **Read / Diagnostics only** (`Write` blocked) |
+| **`RED`** | Packet loss `> 0%`, `p95 RTT > 35 ms`, `VBATT < 12.10 V`, USB closed, or WebSocket offline | **All operations blocked** |
 
-## Gate 2 — Ambiente Windows Local
-- `PCMflash` localizado e acessível.
-- Dongle USB de licença conectado e com status `OK` no Windows.
-- Driver virtual 32-bit `ROTPPhoneJ2534.dll` registrado em `HKLM\SOFTWARE\WOW6432Node\PassThruSupport.04.04`.
-- Regra de Firewall TCP `9254` restrita exclusivamente à sub-rede privada local (`LocalSubnet`).
-- Endpoint `/j2534` restrito exclusivamente a `127.0.0.1` (loopback).
+## Gate 2 — Windows Host Readiness
+- `PCMflash` executable located.
+- USB license dongle detected with Windows status `OK`.
+- 32-bit `ROTPPhoneJ2534.dll` registered in `HKLM\SOFTWARE\WOW6432Node\PassThruSupport.04.04`.
+- Windows Firewall TCP `9254` rule scoped strictly to `LocalSubnet` (Private profile).
+- `/j2534` RPC endpoint bound strictly to loopback (`127.0.0.1` / `::1`).
 
-## Gate 3 — Auditoria Forense do Arquivo Binário (`.bin`)
-- Tamanho físico idêntico ao da Flash da MCU (`2.097.152 bytes` = `2,0 MB` para `TC1767`). Arquivos recortados de `1,5 MB` são bloqueados automaticamente.
-- `62/62` blocos de checksum `sum16` íntegros.
-- Presença e integridade das regiões de assinatura digital e do banco superior (`0x180000..0x1FFFFF`).
-- Assinaturas `SW Version` e `Calibration` compatíveis com a ECU identificada.
-- Hash criptográfico `SHA-256` conferido antes do carregamento no PCMflash.
+## Gate 3 — Binary Forensic Audit (`.bin`)
+- Physical size matches MCU flash size (`2,097,152 bytes` = `2.0 MB` for `TC1767`). Trimmed `1.5 MB` images are hard-rejected.
+- `62/62` valid `sum16` checksum blocks.
+- Intact signature regions and upper bank (`0x180000..0x1FFFFF`).
+- Matching `SW Version` and `Calibration` identifiers.
+- Exact `SHA-256` match prior to loading into PCMflash.
 
-## Gate 4 — Confirmação Humana Obrigatória (`Human-in-the-Loop`)
-- O campo `write_armed` inicia em `False` em toda inicialização e retorna automaticamente a `False` no bloco `finally` de toda operação.
-- A escrita real só é executada quando `human_confirmed == true` é enviado explicitamente após revisão de:
-  1. Arquivo alvo e `SHA-256`;
-  2. Módulo `[19]` selecionado e `Verify&Fix CRC = ON`;
-  3. Carregador estabilizado plugado na bateria;
-  4. Ignição ligada (`ON`) com motor desligado (`OFF`).
+## Gate 4 — Human-in-the-Loop Confirmation
+- `write_armed` defaults to `False` on startup and resets to `False` inside `finally`.
+- Real writes require `human_confirmed == true` after reviewing:
+  1. Target binary and `SHA-256`;
+  2. Module `[19]` selected and `Verify&Fix CRC = ON`;
+  3. Stabilized battery charger connected;
+  4. Ignition `ON` with engine `OFF`.

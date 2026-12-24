@@ -115,7 +115,7 @@ public final class RotpForegroundService extends Service {
                 addLog("Cabo USB-OTG plugado! Buscando Tactrix OpenPort 2.0...");
                 scanAndConnectUsb();
             } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(act)) {
-                addLog("⚠️ Cabo USB-OTG desconectado!");
+                addLog("[WARN] Cabo USB-OTG desconectado!");
                 if (!driver.isSimulated()) {
                     driver.closePhysicalUsbOnly();
                     pushTelemetryNow();

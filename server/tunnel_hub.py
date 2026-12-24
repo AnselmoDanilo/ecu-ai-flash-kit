@@ -841,7 +841,7 @@ async def api_control_command(request: Request) -> JSONResponse:
                 if extra.get("flash_active"):
                     STATE.flash_active = True
                     STATE.alert_level = "danger"
-                    STATE.alert_text = "⚠️ GRAVAÇÃO ATIVA NA ECU — NÃO DESLIGUE A IGNIÇÃO NEM DESCONECTE O CABO!"
+                    STATE.alert_text = "[WARN] GRAVAÇÃO ATIVA NA ECU — NÃO DESLIGUE A IGNIÇÃO NEM DESCONECTE O CABO!"
                 asyncio.run_coroutine_threadsafe(broadcast_status(), loop)
 
             try:
@@ -985,7 +985,7 @@ async def api_control_command(request: Request) -> JSONResponse:
                         STATE.write_armed_sha256 = target["sha256"]
                         STATE.flash_active = True
                         STATE.alert_level = "danger"
-                        STATE.alert_text = "⚠️ GRAVAÇÃO ATIVA NA ECU — NÃO DESLIGUE A IGNIÇÃO NEM DESCONECTE O CABO!"
+                        STATE.alert_text = "[WARN] GRAVAÇÃO ATIVA NA ECU — NÃO DESLIGUE A IGNIÇÃO NEM DESCONECTE O CABO!"
                         STATE.log(f"INICIANDO WRITE REAL: {target['filename']} [SHA={target['sha256_short']}]", "WARN")
                         await broadcast_status()
 
@@ -999,15 +999,15 @@ async def api_control_command(request: Request) -> JSONResponse:
                         )
                         STATE.job_progress = 100 if res.get("ok") else STATE.job_progress
                         if res.get("ok"):
-                            STATE.job_phase = "✅ ESCRITA CONCLUÍDA COM SUCESSO!"
+                            STATE.job_phase = "[OK] ESCRITA CONCLUÍDA COM SUCESSO!"
                             STATE.job_message = "Desligue a ignição (OFF) por 15 segundos e religue para confirmar."
                             STATE.alert_level = "success"
-                            STATE.alert_text = "✅ CONCLUÍDO! Desligue a chave (OFF) por 15s, depois faça 'Identificar ECU'."
+                            STATE.alert_text = "[OK] CONCLUÍDO! Desligue a chave (OFF) por 15s, depois faça 'Identificar ECU'."
                         else:
-                            STATE.job_phase = "❌ ERRO NA ESCRITA"
+                            STATE.job_phase = "[ERROR] ERRO NA ESCRITA"
                             STATE.job_message = str(res.get("error", "Erro reportado pelo PCMflash"))
                             STATE.alert_level = "danger"
-                            STATE.alert_text = "⚠️ NÃO DESLIGUE A IGNIÇÃO! Mantenha carregador ligado e verifique o log."
+                            STATE.alert_text = "[WARN] NÃO DESLIGUE A IGNIÇÃO! Mantenha carregador ligado e verifique o log."
                         STATE.last_job_result = res
 
                 else:
@@ -1185,7 +1185,7 @@ async def _exec_run_full_workflow() -> JSONResponse:
 
     elapsed = (time.perf_counter() - t0) * 1000.0
     all_ok = all(s["ok"] for s in steps) and len(new_cal) > 0
-    summary = f"✅ WORKFLOW SIMULADO COMPLETO ({elapsed:.0f} ms): 4/4 blocos + Escudo CRC32 + Cal={new_cal}"
+    summary = f"[OK] WORKFLOW SIMULADO COMPLETO ({elapsed:.0f} ms): 4/4 blocos + Escudo CRC32 + Cal={new_cal}"
     STATE.log(summary)
     return JSONResponse({"ok": all_ok, "elapsed_ms": round(elapsed, 1), "new_cal_id": new_cal, "steps": steps, "summary": summary})
 
