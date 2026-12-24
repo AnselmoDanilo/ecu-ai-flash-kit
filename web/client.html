@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Remote OBD Tunnel — Portal do Cliente (WebSerial J2534)</title>
+  <style>
+    :root {
+      --bg: #070b14;
+      --card: #101726;
+      --border: #1e2a45;
+      --accent: #00e5ff;
+      --green: #00e676;
+      --amber: #ffab00;
+      --red: #ff5252;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: radial-gradient(circle at top, #111c33 0%, var(--bg) 70%);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      min-height: 100vh;
+      padding: 24px;
+    }
+    .container { max-width: 960px; margin: 0 auto; }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 24px;
+      margin-bottom: 20px;
+    }
+    .brand h1 { font-size: 1.35rem; letter-spacing: 0.4px; }
+    .brand p { color: var(--muted); font-size: 0.86rem; margin-top: 4px; }
+    .session-badge {
+      background: rgba(0, 229, 255, 0.12);
+      border: 1px solid var(--accent);
+      color: var(--accent);
+      padding: 8px 16px;
+      border-radius: 999px;
+      font-family: monospace;
+      font-size: 1rem;
+      font-weight: 700;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 16px;
+      margin-bottom: 20px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+    }
+    .card h2 {
+      font-size: 0.9rem;
+      text-transform: uppercase;
+      letter-spacing: 0.8px;
+      color: var(--muted);
+      margin-bottom: 12px;
+    }
+    .big-metric {
+      font-size: 2.1rem;
+      font-weight: 800;
+      font-family: "SF Mono", Menlo, monospace;
+      margin: 6px 0;
+    }
+    .sub-metric { font-size: 0.85rem; color: var(--muted); }
+    .btn-primary {
+      width: 100%;
+      padding: 15px 20px;
+      border-radius: 10px;
+      border: none;
+      background: linear-gradient(135deg, #00e5ff, #0091ea);
+      color: #04101f;
+      font-weight: 800;
+      font-size: 1rem;
+      cursor: pointer;
+      transition: transform 0.12s, box-shadow 0.2s;
+      margin-top: 10px;
+    }
+    .btn-primary:hover {
+      transform: translateY(-1px);
+      box-shadow: 0 6px 20px rgba(0, 229, 255, 0.3);
+    }
+    .btn-primary:disabled {
+      background: #25334d;
+      color: #6b7d99;
+      cursor: not-allowed;
+      box-shadow: none;
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 0.84rem;
+      font-weight: 600;
+    }
+    .dot { width: 9px; height: 9px; border-radius: 50%; }
+    .ok { background: rgba(0, 230, 118, 0.14); color: var(--green); }
+    .ok .dot { background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .warn { background: rgba(255, 171, 0, 0.14); color: var(--amber); }
+    .warn .dot { background: var(--amber); }
+    .err { background: rgba(255, 82, 82, 0.14); color: var(--red); }
+    .err .dot { background: var(--red); }
+
+    .safety-banner {
+      background: rgba(0, 229, 255, 0.07);
+      border: 1px solid rgba(0, 229, 255, 0.28);
+      border-radius: 12px;
+      padding: 16px 20px;
+      margin-bottom: 20px;
+      font-size: 0.92rem;
+      line-height: 1.5;
+    }
+    .log-box {
+      background: #050811;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      height: 240px;
+      overflow-y: auto;
+      padding: 12px;
+      font-family: "SF Mono", Menlo, monospace;
+      font-size: 0.8rem;
+      color: #a9c1e8;
+    }
+    .log-line { margin-bottom: 4px; }
+    .log-line .ts { color: #546a8c; margin-right: 8px; }
+    .input-row {
+      display: flex;
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .input-row input {
+      flex: 1;
+      background: #080d1a;
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-family: monospace;
+      font-size: 1rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <h1>REMOTE OBD TUNNEL <span style="color:var(--accent)">ROTP v1.0</span></h1>
+        <p>Ponte Remota WebSerial J2534 — Conexão Direta Navegador ↔ Conector OBD-II</p>
+      </div>
+      <div class="session-badge" id="sessionBadge">SALA: ROTP-SESSION-01</div>
+    </header>
+
+    <div class="safety-banner">
+      <strong>Instruções para o Cliente / Oficina Parceira:</strong>
+      1) Conecte o cabo <strong>Tactrix OpenPort 2.0</strong> na tomada OBD-II do carro e na USB deste notebook. &nbsp;|&nbsp;
+      2) Vire a chave de ignição para <strong>ON (painel aceso, motor desligado)</strong>. &nbsp;|&nbsp;
+      3) Clique em <strong>Conectar Cabo USB</strong> abaixo. Seus dados e o mapa do preparador trafegam criptografados em memória RAM com proteção <em>Atomic CRC32</em> e <em>Keep-Alive 0x3E</em> local.
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>1. Conector USB (WebSerial)</h2>
+        <div id="usbStatusPill" class="status-pill warn">
+          <span class="dot"></span>
+          <span id="usbStatusText">Aguardando conexão USB</span>
+        </div>
+        <div class="big-metric" id="fwDisplay">—</div>
+        <div class="sub-metric" id="usbSubText">Clique abaixo e selecione "OpenPort 2.0"</div>
+        <button class="btn-primary" id="btnConnectUsb">🔌 Conectar Cabo Tactrix USB</button>
+        <button class="btn-primary" id="btnSimulateEcu" style="background: linear-gradient(135deg, #00e676, #00bfa5); margin-top: 8px;">
+          🧪 Simular Cabo Tactrix + ECU Bosch ME17.9.2
+        </button>
+      </div>
+
+      <div class="card">
+        <h2>2. Túnel com o Preparador (WAN)</h2>
+        <div id="wsStatusPill" class="status-pill warn">
+          <span class="dot"></span>
+          <span id="wsStatusText">Conectando ao Hub...</span>
+        </div>
+        <div class="big-metric" id="pingDisplay">-- ms</div>
+        <div class="sub-metric" id="jitterDisplay">Jitter: -- ms | Keep-Alive 0x3E: Ativo</div>
+        <div class="input-row">
+          <input type="text" id="sessionInput" value="ROTP-SESSION-01" placeholder="Código da Sessão" />
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>3. Saúde da Bateria & Barramento CAN</h2>
+        <div id="vbattPill" class="status-pill ok">
+          <span class="dot"></span>
+          <span id="vbattStateText">Tensão OBD-II (Pino 16)</span>
+        </div>
+        <div class="big-metric" id="vbattDisplay">12.60 V</div>
+        <div class="sub-metric" id="canStatsDisplay">TX: 0 frames | RX: 0 frames (0 KB)</div>
+        <div class="sub-metric" id="flashShieldDisplay" style="margin-top:6px; color:var(--accent);">
+          🛡️ Blocos Flash Verificados (CRC32 + RAM Zero): 0
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Monitor de Eventos do Protocolo ROTP v1.0 (Tempo Real)</h2>
+      <div class="log-box" id="logBox"></div>
+    </div>
+  </div>
+
+  <script type="module">
+    import { TactrixWebSerialDriver } from "/static/tactrix_webserial.js";
+
+    const logBox = document.getElementById("logBox");
+    function addLog(msg, color = "#a9c1e8") {
+      const div = document.createElement("div");
+      div.className = "log-line";
+      const now = new Date().toLocaleTimeString("pt-BR", { hour12: false }) + "." + String(Date.now() % 1000).padStart(3, "0");
+      div.innerHTML = `<span class="ts">[${now}]</span><span style="color:${color}">${msg}</span>`;
+      logBox.appendChild(div);
+      logBox.scrollTop = logBox.scrollHeight;
+      while (logBox.children.length > 250) logBox.removeChild(logBox.firstChild);
+    }
+
+    const driver = new TactrixWebSerialDriver((ev) => {
+      if (ev.type === "usb_connected") {
+        document.getElementById("usbStatusPill").className = "status-pill ok";
+        document.getElementById("usbStatusText").textContent = "Tactrix OpenPort 2.0 Conectado";
+        document.getElementById("fwDisplay").textContent = `FW ${ev.detail.fwVersion}`;
+        document.getElementById("usbSubText").textContent = "Canal USB CDC-ACM local (<1ms) pronto";
+        document.getElementById("btnConnectUsb").textContent = "✅ Cabo Tactrix Conectado na USB";
+        addLog(`Cabo Tactrix OpenPort 2.0 inicializado via WebSerial (FW: ${ev.detail.fwVersion})`, "#00e676");
+        sendTelemetry();
+      } else if (ev.type === "usb_disconnected") {
+        document.getElementById("usbStatusPill").className = "status-pill err";
+        document.getElementById("usbStatusText").textContent = "Cabo USB Desconectado";
+        addLog(`Cabo USB desconectado: ${ev.detail.reason}`, "#ff5252");
+        sendTelemetry();
+      } else if (ev.type === "channel_open") {
+        addLog(`Canal J2534 aberto pelo preparador: Protocol=${ev.detail.protocolId} @ ${ev.detail.baud} bps`, "#00e5ff");
+      } else if (ev.type === "flash_write_block") {
+        addLog(`Bloco Flash UDS (0x${ev.detail.sid.toString(16).toUpperCase()}) recebido (${ev.detail.bytes}B) -> CRC32 OK -> Gravado no CAN -> RAM limpa`, "#00e676");
+      } else if (ev.type === "keepalive_injected") {
+        addLog(`Keep-Alive Autônomo 0x3E 0x80 injetado na borda (#${ev.detail.count}) para proteger sessão da ECU`, "#ffab00");
+      } else if (ev.type === "error") {
+        addLog(`ERRO: ${ev.detail.message}`, "#ff5252");
+      }
+      updateCounters();
+    });
+
+    function updateCounters() {
+      const kb = (driver.stats.bytesTransferred / 1024).toFixed(1);
+      document.getElementById("canStatsDisplay").textContent =
+        `TX: ${driver.stats.txFrames} frames | RX: ${driver.stats.rxFrames} frames (${kb} KB)`;
+      document.getElementById("flashShieldDisplay").textContent =
+        `🛡️ Blocos Flash Verificados (CRC32 + RAM Zero): ${driver.stats.flashBlocksVerified} | Keep-Alives 0x3E: ${driver.stats.keepAlivesInjected}`;
+      const v = (driver.vbattMv / 1000).toFixed(2);
+      document.getElementById("vbattDisplay").textContent = `${v} V`;
+      document.getElementById("vbattPill").className = driver.vbattMv >= 11800 ? "status-pill ok" : "status-pill err";
+    }
+
+    document.getElementById("btnConnectUsb").addEventListener("click", async () => {
+      try {
+        await driver.requestAndConnectUSB();
+      } catch (err) {
+        addLog(`Não foi possível abrir WebSerial: ${err.message}`, "#ff5252");
+      }
+    });
+
+    document.getElementById("btnSimulateEcu").addEventListener("click", async () => {
+      try {
+        await driver.enableVirtualEcuSimulator();
+        document.getElementById("btnSimulateEcu").textContent = "✅ Simulador ECU Bosch ME17.9.2 Ativo";
+      } catch (err) {
+        addLog(`Erro ao iniciar simulador: ${err.message}`, "#ff5252");
+      }
+    });
+
+    // WebSocket Tunnel Connection to Hub
+    let ws = null;
+    let lastPingSent = 0;
+    let rttHistory = [];
+
+    function connectWebSocket() {
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const sessionCode = document.getElementById("sessionInput").value.trim() || "ROTP-SESSION-01";
+      document.getElementById("sessionBadge").textContent = `SALA: ${sessionCode}`;
+      ws = new WebSocket(`${proto}//${location.host}/ws/tunnel?role=client&session=${encodeURIComponent(sessionCode)}`);
+
+      ws.onopen = () => {
+        document.getElementById("wsStatusPill").className = "status-pill ok";
+        document.getElementById("wsStatusText").textContent = "Conectado ao Servidor do Preparador";
+        addLog(`Túnel ROTP v1.0 estabelecido com o Servidor (Sessão ${sessionCode})`, "#00e5ff");
+        sendTelemetry();
+      };
+
+      ws.onmessage = async (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === "pong") {
+            const rtt = Math.max(1, Date.now() - msg.client_ts);
+            rttHistory.push(rtt);
+            if (rttHistory.length > 20) rttHistory.shift();
+            const avg = rttHistory.reduce((a, b) => a + b, 0) / rttHistory.length;
+            const jitter = Math.round(rttHistory.reduce((a, b) => a + Math.abs(b - avg), 0) / rttHistory.length);
+            document.getElementById("pingDisplay").textContent = `${rtt} ms`;
+            document.getElementById("jitterDisplay").textContent =
+              `Jitter: ${jitter} ms | Keep-Alive 0x3E: Ativo (${driver.stats.keepAlivesInjected})`;
+            return;
+          }
+
+          if (msg.type === "j2534_rpc") {
+            const req = msg.req || {};
+            const reply = await driver.handleRpcRequest(req);
+            ws.send(JSON.stringify({
+              type: "j2534_rpc_reply",
+              rpc_id: msg.rpc_id,
+              reply,
+            }));
+            updateCounters();
+          }
+        } catch (err) {
+          addLog(`Erro ao processar comando RPC: ${err.message}`, "#ff5252");
+        }
+      };
+
+      ws.onclose = () => {
+        document.getElementById("wsStatusPill").className = "status-pill warn";
+        document.getElementById("wsStatusText").textContent = "Reconectando ao Hub...";
+        setTimeout(connectWebSocket, 1500);
+      };
+    }
+
+    function sendTelemetry() {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({
+        type: "client_telemetry",
+        usb_open: driver.isOpen,
+        fw_version: driver.fwVersion,
+        vbatt_mv: driver.vbattMv,
+        tx_frames: driver.stats.txFrames,
+        rx_frames: driver.stats.rxFrames,
+        bytes_transferred: driver.stats.bytesTransferred,
+        flash_blocks_verified: driver.stats.flashBlocksVerified,
+        keepalives_injected: driver.stats.keepAlivesInjected,
+        uds_session_mode: driver.stats.udsSessionMode,
+        user_agent: navigator.userAgent,
+      }));
+    }
+
+    setInterval(async () => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        lastPingSent = Date.now();
+        ws.send(JSON.stringify({ type: "ping", client_ts: lastPingSent }));
+        if (driver.isOpen && !driver._inCcpChunk) {
+          await driver.readVbatt();
+          updateCounters();
+        }
+        sendTelemetry();
+      }
+    }, 2000);
+
+    connectWebSocket();
+  </script>
+</body>
+</html>

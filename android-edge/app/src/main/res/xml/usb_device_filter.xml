@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Tactrix OpenPort 2.0 (VID 0x0403 / 1027, PID 0xCC4D / 52301) -->
+    <usb-device vendor-id="1027" product-id="52301" />
+    <!-- Generic USB CDC-ACM Communications class (2) / CDC-Data (10) fallback -->
+    <usb-device class="2" />
+    <usb-device class="10" />
+</resources>

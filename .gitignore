@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# Runtime logs, backups & screenshots (NEVER commit vehicle dumps or logs)
+logs/
+backups/
+*.log
+*.jsonl
+*.png
+tunnel_health_cert.json
+
+# Secrets & environment config
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore
+
+# Android build artifacts (compile locally via android-edge/build_apk.ps1)
+android-edge/build_fast/
+android-edge/build/
+android-edge/.gradle/
+android-edge/*.apk
+android-edge/*.idsig
+
+# Windows DLL build artifacts (compile locally via drivers/rotp_j2534_dll/build_dll.ps1)
+drivers/rotp_j2534_dll/build/
+*.dll
+*.exe
+*.pdb
+
+# Vehicle backup dumps (allow ONLY the official release binary in releases/)
+*.ori
+*.mod
+*.xdf
+*.kp
+*.a2l
+backups/*.bin
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
