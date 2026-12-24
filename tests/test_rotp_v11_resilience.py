@@ -259,7 +259,7 @@ async def run_all_tests() -> None:
 
         print("\n=== TEST 5: LAN Auth Token (ROTP_AUTH_TOKEN) & Loopback Guard ===")
         assert hub._is_loopback("127.0.0.1") is True and hub._is_loopback("::1") is True
-        assert hub._is_loopback("192.168.1.50") is False and hub._is_loopback("10.0.0.5") is False
+        assert hub._is_loopback("192.168.1.100") is False and hub._is_loopback("198.51.100.10") is False
         prev_tok = hub.ROTP_AUTH_TOKEN
         try:
             hub.ROTP_AUTH_TOKEN = "unit-test-secret-token"
