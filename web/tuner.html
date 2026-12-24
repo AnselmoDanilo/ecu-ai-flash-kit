@@ -98,9 +98,9 @@
   <div class="container">
     <header>
       <div>
-        <h1>CENTRAL DO PREPARADOR — <span style="color:var(--accent)">REMOTE OBD TUNNEL (ROTP v1.0)</span></h1>
+        <h1>CENTRAL DO PREPARADOR — <span style="color:var(--accent)">REMOTE OBD TUNNEL (ROTP v1.1)</span></h1>
         <p style="color:var(--muted); font-size:0.88rem; margin-top:4px;">
-          Ponte J2534 Ativa na Porta <strong>9253</strong> (PCMflash / BitBox / EcuFlash) &nbsp;|&nbsp; Portal WebSerial Cliente na Porta <strong>9254</strong>
+          Ponte J2534 Loopback em <strong>127.0.0.1:9254</strong> (PCMflash) &nbsp;|&nbsp; Portal WebSerial Cliente na Porta <strong>9254</strong>
         </p>
       </div>
       <div class="badge" id="routeModeBadge">Modo: Auto (Browser WebSerial + Fallback USB Local)</div>
@@ -133,7 +133,7 @@
         <button class="btn" id="btnRunWorkflow" style="border-color:var(--green); color:var(--green); background:rgba(0,230,118,0.14);">
           Rodar Workflow Completo de Remap (8 Etapas)
         </button>
-        <div class="sub-val" id="diagResult" style="margin-top:10px; color:var(--green);">Pronto para comandos do PCMflash (porta 9253) ou Simulação E2E.</div>
+        <div class="sub-val" id="diagResult" style="margin-top:10px; color:var(--green);">Pronto para comandos do PCMflash (loopback 127.0.0.1:9254) ou Simulação E2E.</div>
       </div>
     </div>
 
@@ -154,11 +154,15 @@
       while (logEl.children.length > 300) logEl.removeChild(logEl.firstChild);
     }
 
-    document.getElementById("clientLink").textContent = `Link p/ Cliente: ${location.origin}/client`;
+    const authToken = new URLSearchParams(location.search).get("token") || "";
+    const apiHeaders = authToken ? { "X-ROTP-Token": authToken } : {};
+
+    document.getElementById("clientLink").textContent =
+      `Link p/ Cliente: ${location.origin}/client` + (authToken ? `?token=${encodeURIComponent(authToken)}` : "");
 
     async function refreshStatus() {
       try {
-        const res = await fetch("/api/status");
+        const res = await fetch("/api/status", { headers: apiHeaders });
         const st = await res.json();
         document.getElementById("routeModeBadge").textContent = `Transporte Ativo: ${st.active_backend}`;
         if (st.browser_client_connected) {
@@ -189,21 +193,21 @@
     }
 
     document.getElementById("btnReadVbatt").addEventListener("click", async () => {
-      const r = await fetch("/api/test-vbatt", { method: "POST" });
+      const r = await fetch("/api/test-vbatt", { method: "POST", headers: apiHeaders });
       const d = await r.json();
       document.getElementById("diagResult").textContent = `Tensão Lida: ${(d.vbatt_mv / 1000).toFixed(2)} V (via ${d.backend})`;
     });
 
     document.getElementById("btnTestId").addEventListener("click", async () => {
       document.getElementById("diagResult").textContent = "Consultando ECU 0x7E0 pelo túnel...";
-      const r = await fetch("/api/test-ecu-id", { method: "POST" });
+      const r = await fetch("/api/test-ecu-id", { method: "POST", headers: apiHeaders });
       const d = await r.json();
       document.getElementById("diagResult").textContent = d.summary || JSON.stringify(d);
     });
 
     document.getElementById("btnRunWorkflow").addEventListener("click", async () => {
       document.getElementById("diagResult").textContent = "Executando Workflow Completo de Remap Remoto (8 etapas)...";
-      const r = await fetch("/api/run-full-workflow", { method: "POST" });
+      const r = await fetch("/api/run-full-workflow", { method: "POST", headers: apiHeaders });
       const d = await r.json();
       document.getElementById("diagResult").textContent = d.summary || JSON.stringify(d);
     });

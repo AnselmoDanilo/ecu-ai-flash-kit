@@ -27,6 +27,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
@@ -76,6 +77,7 @@ public final class RotpForegroundService extends Service {
     private volatile boolean wsConnected = false;
     private volatile String serverHost = "192.168.1.100";
     private volatile int serverPort = 9254;
+    private volatile String authToken = "";
     private volatile int localReconnects = 0;
     private volatile long lastRttMs = -1;
     private volatile String currentHubBootId = "";
@@ -279,7 +281,22 @@ public final class RotpForegroundService extends Service {
     }
 
     public synchronized void startTunnel(String hostPort) {
+        startTunnel(hostPort, this.authToken);
+    }
+
+    public synchronized void startTunnel(String hostPort, String token) {
         String clean = hostPort.trim().replace("http://", "").replace("ws://", "");
+        String resolvedToken = token != null ? token.trim() : "";
+        int qIdx = clean.indexOf('?');
+        if (qIdx >= 0) {
+            String query = clean.substring(qIdx + 1);
+            clean = clean.substring(0, qIdx);
+            if (resolvedToken.isEmpty() && query.contains("token=")) {
+                String tail = query.substring(query.indexOf("token=") + 6);
+                int amp = tail.indexOf('&');
+                resolvedToken = amp >= 0 ? tail.substring(0, amp) : tail;
+            }
+        }
         int slash = clean.indexOf('/');
         if (slash > 0) clean = clean.substring(0, slash);
         int colon = clean.indexOf(':');
@@ -290,13 +307,15 @@ public final class RotpForegroundService extends Service {
             serverHost = clean;
             serverPort = 9254;
         }
+        this.authToken = resolvedToken;
 
         if (running) {
             stopTunnel();
         }
         running = true;
         localReconnects = 0;
-        addLog("Iniciando túnel resiliente para " + serverHost + ":" + serverPort + "...");
+        addLog("Iniciando túnel resiliente para " + serverHost + ":" + serverPort
+                + (authToken.isEmpty() ? "..." : " (auth token ativo)..."));
 
         wsSupervisorThread = new Thread(this::wsSupervisorLoop, "ROTP-WS-Supervisor");
         wsSupervisorThread.start();
@@ -325,10 +344,14 @@ public final class RotpForegroundService extends Service {
                 final Object closedSignal = new Object();
                 final boolean[] isClosed = new boolean[]{false};
 
+                String wsPath = "/ws/tunnel?kind=android_edge&session=ROTP-SESSION-01";
+                if (!authToken.isEmpty()) {
+                    wsPath += "&token=" + URLEncoder.encode(authToken, "UTF-8");
+                }
                 SimpleWebSocketClient client = new SimpleWebSocketClient(
                         serverHost,
                         serverPort,
-                        "/ws/tunnel?kind=android_edge&session=ROTP-SESSION-01",
+                        wsPath,
                         new SimpleWebSocketClient.Listener() {
                             @Override
                             public void onOpen() {
@@ -506,6 +529,7 @@ public final class RotpForegroundService extends Service {
                 conn.setConnectTimeout(2000);
                 conn.setReadTimeout(2500);
                 conn.setRequestMethod("GET");
+                if (!authToken.isEmpty()) conn.setRequestProperty("X-ROTP-Token", authToken);
                 if (conn.getResponseCode() == 200) {
                     String body = readStream(conn);
                     JSONObject st = new JSONObject(body);
@@ -538,6 +562,7 @@ public final class RotpForegroundService extends Service {
                 conn.setRequestMethod("POST");
                 conn.setDoOutput(true);
                 conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                if (!authToken.isEmpty()) conn.setRequestProperty("X-ROTP-Token", authToken);
                 byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
                 try (OutputStream os = conn.getOutputStream()) {
                     os.write(bytes);
@@ -636,7 +661,7 @@ public final class RotpForegroundService extends Service {
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
-        return b.setContentTitle("ROTP Cockpit · Azera ME17.9.2")
+        return b.setContentTitle("ROTP Cockpit · ECU Bridge")
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
                 .setOngoing(true)

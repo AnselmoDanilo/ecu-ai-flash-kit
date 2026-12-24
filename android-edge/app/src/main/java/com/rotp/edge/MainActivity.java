@@ -55,6 +55,7 @@ public final class MainActivity extends Activity implements RotpForegroundServic
     private TextView txtGateBadge;
     private TextView txtAlertBanner;
     private EditText edtServer;
+    private EditText edtToken;
     private Button btnConnect;
     private Button btnUsbScan;
     private Button btnSimToggle;
@@ -89,7 +90,7 @@ public final class MainActivity extends Activity implements RotpForegroundServic
             if (autoRoad) {
                 service.startRoadTest();
             } else if (!service.isRunning() && !service.isRoadTestActive()) {
-                service.startTunnel(edtServer.getText().toString());
+                service.startTunnel(edtServer.getText().toString(), edtToken.getText().toString());
             }
             service.scanAndConnectUsb();
             refreshUi();
@@ -272,13 +273,26 @@ public final class MainActivity extends Activity implements RotpForegroundServic
         btnConnect = makeBtn("CONECTAR", 0xFF0284C7, Color.WHITE, v -> {
             if (service == null) return;
             if (service.isRunning()) service.stopTunnel();
-            else service.startTunnel(edtServer.getText().toString());
+            else service.startTunnel(edtServer.getText().toString(), edtToken.getText().toString());
             refreshUi();
         });
         LinearLayout.LayoutParams lpBtn = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lpBtn.leftMargin = dp(8);
         rowSrv.addView(btnConnect, lpBtn);
+
+        edtToken = new EditText(this);
+        edtToken.setHint("ROTP_AUTH_TOKEN (opcional)");
+        edtToken.setTextColor(0xFFF8FAFC);
+        edtToken.setHintTextColor(0xFF64748B);
+        edtToken.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        edtToken.setSingleLine(true);
+        edtToken.setBackground(roundedBg(0xFF0B1120, 0xFF334155, 8));
+        edtToken.setPadding(dp(10), dp(7), dp(10), dp(7));
+        LinearLayout.LayoutParams lpTok = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lpTok.topMargin = dp(6);
+        connCard.addView(edtToken, lpTok);
 
         LinearLayout rowHw = new LinearLayout(this);
         rowHw.setOrientation(LinearLayout.HORIZONTAL);
@@ -408,7 +422,7 @@ public final class MainActivity extends Activity implements RotpForegroundServic
         root.addView(ctrlCard, lpCard);
 
         TextView ctrlTitle = new TextView(this);
-        ctrlTitle.setText("CONTROLE DOS AGENTES NO SERVIDOR (192.168.1.100)");
+        ctrlTitle.setText("CONTROLE DOS AGENTES NO SERVIDOR");
         ctrlTitle.setTextColor(0xFF94A3B8);
         ctrlTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         ctrlTitle.setTypeface(Typeface.DEFAULT_BOLD);
@@ -761,7 +775,7 @@ public final class MainActivity extends Activity implements RotpForegroundServic
         } else {
             cardPcVal.setText("OFFLINE");
             cardPcVal.setTextColor(0xFF94A3B8);
-            cardPcSub.setText("Servidor 192.168.1.100:9254");
+            cardPcSub.setText("Servidor " + service.getServerEndpoint());
             txtLog.setText(service.getLogsText());
         }
 

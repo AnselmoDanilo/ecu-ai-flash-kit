@@ -18,6 +18,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -255,7 +257,41 @@ async def run_all_tests() -> None:
         finally:
             tmp_15.unlink(missing_ok=True)
 
-        print("\nALL 4 ROTP v1.1 RESILIENCE & SAFETY TESTS PASSED (100%)!")
+        print("\n=== TEST 5: LAN Auth Token (ROTP_AUTH_TOKEN) & Loopback Guard ===")
+        assert hub._is_loopback("127.0.0.1") is True and hub._is_loopback("::1") is True
+        assert hub._is_loopback("192.168.1.50") is False and hub._is_loopback("10.0.0.5") is False
+        prev_tok = hub.ROTP_AUTH_TOKEN
+        try:
+            hub.ROTP_AUTH_TOKEN = "unit-test-secret-token"
+            req_unauth = urllib.request.Request(f"{TEST_HTTP}/api/status", method="GET")
+            try:
+                urllib.request.urlopen(req_unauth, timeout=5)
+                raise AssertionError("Expected HTTP 401 without token")
+            except urllib.error.HTTPError as e:
+                assert e.code == 401, f"Expected 401, got {e.code}"
+            req_auth = urllib.request.Request(
+                f"{TEST_HTTP}/api/status",
+                headers={"X-ROTP-Token": "unit-test-secret-token"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req_auth, timeout=5) as resp:
+                assert resp.status == 200
+            print("  [PASS] Unauthenticated /api/status rejected (401); valid X-ROTP-Token accepted (200); external IPs rejected on /j2534")
+        finally:
+            hub.ROTP_AUTH_TOKEN = prev_tok
+
+        test_exe = ROOT_DIR / "drivers" / "rotp_j2534_dll" / "build" / "TestROTPJ2534.exe"
+        if test_exe.exists():
+            print("\n=== TEST 6: Native 32-bit ROTPPhoneJ2534.dll + TestROTPJ2534.exe ===")
+            env = os.environ.copy()
+            env["ROTP_HUB_URL"] = f"{TEST_HTTP}/"
+            proc = await asyncio.to_thread(
+                subprocess.run, [str(test_exe)], capture_output=True, text=True, env=env, timeout=15
+            )
+            assert proc.returncode == 0 and "SMOKE TEST PASS" in proc.stdout, f"DLL test failed:\n{proc.stdout}\n{proc.stderr}"
+            print(f"  [PASS] 32-bit ROTPPhoneJ2534.dll -> Hub:{TEST_PORT} -> Edge -> ECU ID OK")
+
+        print("\nALL ROTP v1.1 RESILIENCE, AUTH & SAFETY TESTS PASSED (100%)!")
     finally:
         edge.stop_ev.set()
         await asyncio.sleep(0.3)

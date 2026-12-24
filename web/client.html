@@ -293,19 +293,25 @@
     function connectWebSocket() {
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       const sessionCode = document.getElementById("sessionInput").value.trim() || "ROTP-SESSION-01";
+      const tokenParam = new URLSearchParams(location.search).get("token") || "";
       document.getElementById("sessionBadge").textContent = `SALA: ${sessionCode}`;
-      ws = new WebSocket(`${proto}//${location.host}/ws/tunnel?role=client&session=${encodeURIComponent(sessionCode)}`);
+      const qs = `role=client&session=${encodeURIComponent(sessionCode)}` + (tokenParam ? `&token=${encodeURIComponent(tokenParam)}` : "");
+      ws = new WebSocket(`${proto}//${location.host}/ws/tunnel?${qs}`);
 
       ws.onopen = () => {
         document.getElementById("wsStatusPill").className = "status-pill ok";
         document.getElementById("wsStatusText").textContent = "Conectado ao Servidor do Preparador";
-        addLog(`Túnel ROTP v1.0 estabelecido com o Servidor (Sessão ${sessionCode})`, "#00e5ff");
+        addLog(`Túnel ROTP v1.1 estabelecido com o Servidor (Sessão ${sessionCode})`, "#00e5ff");
         sendTelemetry();
       };
 
       ws.onmessage = async (event) => {
         try {
           const msg = JSON.parse(event.data);
+          if (msg.type === "srv_ping") {
+            ws.send(JSON.stringify({ type: "srv_pong", ping_id: msg.ping_id || "", ts: Date.now() }));
+            return;
+          }
           if (msg.type === "pong") {
             const rtt = Math.max(1, Date.now() - msg.client_ts);
             rttHistory.push(rtt);
@@ -345,6 +351,7 @@
       ws.send(JSON.stringify({
         type: "client_telemetry",
         usb_open: driver.isOpen,
+        simulated: Boolean(driver.virtualEcu),
         fw_version: driver.fwVersion,
         vbatt_mv: driver.vbattMv,
         tx_frames: driver.stats.txFrames,
