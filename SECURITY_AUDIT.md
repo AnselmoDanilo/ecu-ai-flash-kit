@@ -53,11 +53,37 @@ Validated with `python scripts/security_audit.py`, `python tests/test_rotp_v11_r
 
 ---
 
-## 3. Re-running the audit locally
+## 3. Application, protocol, and runtime security hardening
+
+In addition to the 12 public-release privacy and integrity checks above, an engineering review audited the runtime protocol, HTTP/WebSocket handlers, Win32 automation, C# J2534 DLL, and Android edge service. All 14 findings are closed and covered by automated regression tests in `tests/test_security_hardening.py`:
+
+| ID | Area | Control implemented | Status |
+| :--- | :--- | :--- | :---: |
+| **B-01** | `READ_ONLY` interlock & telemetry | Server enforces `write_armed=False` unconditionally (never bypassed by client-reported `simulated: true`) and validates `client_telemetry` against a strict field/type whitelist | **PASS** |
+| **B-02** | Virtual workflow physical-USB guard | `/api/run-full-workflow` rejects requests with HTTP `409` when physical USB is open (`simulated=False`), unconditionally commands `enable_sim_ecu` before arming, and restores `write_armed` in `finally` | **PASS** |
+| **B-03** | Destructive CAN/UDS/CCP filter | `_contains_destructive_uds()` inspects ISO15765 and Raw CAN ISO-TP (SF/FF) across `0x700..0x7EF` (including `0x7DF` broadcast, `0x7E0` ECU, `0x7E1` TCU), blocks `0x10 0x02`, `0x11`, `0x28`, `0x2E`, `0x31 FF00/FF01`, `0x34`, `0x36`, `0x37`, `0x3D`, and blocks CCP `0x6A0` write/erase commands (`0x03/0x10/0x18/0x22/0x23`) while permitting read commands | **PASS** |
+| **B-04** | Localhost CSRF on `/j2534` & `/api/*` | `/j2534` rejects browser `Origin`/`Sec-Fetch-*` headers (HTTP `403`), enforces strict `Content-Type: application/json` (HTTP `415`), and requires `X-ROTP-Token` when `ROTP_AUTH_TOKEN` is set; mutating `/api/*` endpoints reject cross-site origins | **PASS** |
+| **B-05** | Web cockpit XSS prevention | Removed all `innerHTML` log sinks in `web/tuner.html` and `web/client.html` (replaced with `createElement` + `textContent`) and sanitized WebSocket `kind`/`session` identifiers on the server | **PASS** |
+| **B-06** | Active-flash WebSocket takeover lock | `GET /` serves the read-only cockpit (`tuner.html`); `web/client.html` requires an explicit user button click; `/ws/tunnel` rejects competing connections with close code `1013` while `flash_active` or another host holds the tunnel | **PASS** |
+| **B-07** | Battery voltage gate alignment | `compute_gate()` enforces `MIN_WRITE_VBATT_V = 12.50 V` (`ROTP_MIN_WRITE_VBATT`), matching documentation, skill gates, and Android UI thresholds | **PASS** |
+| **B-08** | Multi-message atomic CRC32 | Hub attaches per-frame `crc32` to every item in `write_msgs`; Android and WebSerial drivers verify all frames before transmitting frame `0`, aborting atomically with `0x99` (`sent=0`) on any mismatch | **PASS** |
+| **B-09** | PCMflash Win32 modal classifier | Replaced generic substring auto-confirm with `classify_pcmflash_modal()`: aborts on error/warning/unusual dialogs, only confirms an explicit allowlist of expected Module `[19]` prompts, and leaves unknown modals untouched | **PASS** |
+| **B-10** | DLL `seq_id` & wire protocol docs | `ROTPBridgeCore.cs` generates monotonic `seq_id` values and forwards `X-ROTP-Token` so `/j2534` `SequenceDeduplicator` operates end-to-end; `PROTOCOL_SPEC_ROTP_V1.md` distinguishes active JSON envelopes from the reference binary `ROTPFrame` codec | **PASS** |
+| **B-11** | J2534 `PassThruStopMsgFilter` | Wired `PassThruStopMsgFilter` end-to-end (`stop_filter` -> `atf<ch> 0 <fid>`) in the C# DLL, Android driver, and WebSerial driver; documented `PassThruStartPeriodicMsg` scope | **PASS** |
+| **B-12** | Multi-ECU audit profile & RSA note | Added optional `profile="generic"` (`ROTP_ECU_PROFILE=generic`) alongside strict default `tc1767_me1792`, and clarified that Python performs structural non-empty RSA checks while PCMflash performs cryptographic verification | **PASS** |
+| **B-13** | Android 15 FGS, thread safety & USB | Switched `RotpForegroundService` to `connectedDevice` with `onTimeout()`, migrated `isoPartial`/`fcTxIds` to `ConcurrentHashMap`, moved `RoadTestLogger` audio alarms off the 50 Hz CAN thread, and restricted USB discovery strictly to Tactrix `VID 0x0403 / PID 0xCC4D` | **PASS** |
+| **B-14** | WebSocket handshake timeout & RFC 6455 | `SimpleWebSocketClient` enforces a `5000 ms` handshake timeout, validates RFC 6455 `Sec-WebSocket-Accept` (SHA-1 + Base64) before clearing timeout, and UI text accurately notes TLS requires `wss://` | **PASS** |
+
+---
+
+## 4. Re-running the audit locally
 
 ```powershell
 # 12-point security, privacy, scope, and binary integrity audit
 python scripts\security_audit.py
+
+# 14-point runtime security hardening regression suite (B-01..B-14)
+python tests\test_security_hardening.py
 
 # Automated resilience and safety test suite
 python tests\test_rotp_v11_resilience.py

@@ -127,11 +127,17 @@ def count_valid_checksum_blocks(buf: bytes) -> int:
     return valid
 
 
-def audit_flash_binary(path: Path | str) -> dict[str, Any]:
-    """Strict forensic audit for TC1767 2.0 MB flashing."""
+def audit_flash_binary(path: Path | str, profile: str | None = None) -> dict[str, Any]:
+    """
+    Forensic pre-flash binary audit.
+    - profile='tc1767_me1792' (default): strict Bosch/Kefico ME(G)17.9.2 TC1767 2.0 MB / 62 sum16 gate.
+    - profile='generic' (or ROTP_ECU_PROFILE=generic): size/entropy/SHA-256 gate for other ECUs
+      where ECU-specific checksum and signature verification is handled by PCMflash.
+    """
+    active_profile = (profile or os.environ.get("ROTP_ECU_PROFILE", "tc1767_me1792")).strip().lower()
     p = Path(path)
     if not p.exists():
-        return {"ok": False, "error": f"Arquivo não encontrado: {p}", "errors": [f"Arquivo não encontrado: {p}"]}
+        return {"ok": False, "profile": active_profile, "error": f"Arquivo não encontrado: {p}", "errors": [f"Arquivo não encontrado: {p}"]}
 
     data = p.read_bytes()
     size = len(data)
@@ -139,6 +145,32 @@ def audit_flash_binary(path: Path | str) -> dict[str, Any]:
 
     errors: list[str] = []
     warnings: list[str] = []
+
+    if active_profile == "generic":
+        if size < 131072 or (size % 65536) != 0:
+            errors.append(f"Tamanho inválido para imagem de ECU genérica: {size:,} bytes (mínimo 128 KB, múltiplo de 64 KB).")
+        if size > 0 and (data.count(0x00) == size or data.count(0xFF) == size):
+            errors.append("Imagem de flash vazia (100% 0x00 ou 0xFF). BLOQUEADO.")
+        warnings.append(
+            "Perfil 'generic' ativo: validação de checksum/assinatura específica da ECU delegada ao PCMflash (Verify&Fix CRC)."
+        )
+        return {
+            "ok": len(errors) == 0,
+            "profile": "generic",
+            "path": str(p),
+            "filename": p.name,
+            "size_bytes": size,
+            "sha256": sha256,
+            "sha256_short": sha256[:16],
+            "checksums_valid": None,
+            "checksums_expected": None,
+            "cal_rsa_present": None,
+            "upper_tail_ok": None,
+            "rsa_verification_note": "Generic profile: ECU-specific checksum and signature verification delegated to PCMflash.",
+            "sw_match": None,
+            "errors": errors,
+            "warnings": warnings,
+        }
 
     if size == ROM_SIZE_1_5MB:
         errors.append(
@@ -178,6 +210,7 @@ def audit_flash_binary(path: Path | str) -> dict[str, Any]:
 
     return {
         "ok": len(errors) == 0,
+        "profile": "tc1767_me1792",
         "path": str(p),
         "filename": p.name,
         "size_bytes": size,
@@ -187,6 +220,7 @@ def audit_flash_binary(path: Path | str) -> dict[str, Any]:
         "checksums_expected": EXPECTED_CHECKSUMS_2MB,
         "cal_rsa_present": cal_rsa_present,
         "upper_tail_ok": upper_tail_ok,
+        "rsa_verification_note": "Structural non-empty check only; cryptographic RSA/CRC validation is performed by PCMflash Verify&Fix CRC.",
         "sw_match": sw_found and cal_found,
         "errors": errors,
         "warnings": warnings,
@@ -326,6 +360,43 @@ def _select_combo_item(parent_hwnd: int, combo_hwnd: int, idx: int) -> None:
     ctrl_id = win32gui.GetDlgCtrlID(combo_hwnd)
     win32gui.SendMessage(combo_hwnd, CB_SETCURSEL, idx, 0)
     win32gui.SendMessage(parent_hwnd, WM_COMMAND, (CBN_SELCHANGE << 16) | (ctrl_id & 0xFFFF), combo_hwnd)
+
+
+PCMFLASH_MODAL_ABORT_KEYWORDS = (
+    "error", "fail", "not responding", "incorrect", "not supported",
+    "cannot", "unable", "corrupt", "invalid", "mismatch", "unusual",
+    "warning", "different", "low voltage", "battery", "damage", "unsupported", "unknown",
+)
+
+PCMFLASH_MODAL_ALLOWLIST = (
+    "switch ignition on",
+    "turn ignition on",
+    "correct checksums",
+    "checksums will be corrected",
+    "start reading",
+    "start writing",
+    "do you want to write",
+    "clear dtc",
+    "clear fault codes",
+)
+
+
+def classify_pcmflash_modal(text: str) -> str:
+    """
+    Classifies a PCMflash Win32 modal dialog strictly:
+      - 'completed': operation succeeded
+      - 'abort': error/warning/unusual condition -> must cancel and abort
+      - 'confirm': exact allowlisted expected prompt -> safe to confirm
+      - 'unknown': unrecognized prompt -> NEVER auto-click
+    """
+    low = (text or "").lower()
+    if "completed successfully" in low:
+        return "completed"
+    if any(k in low for k in PCMFLASH_MODAL_ABORT_KEYWORDS):
+        return "abort"
+    if any(p in low for p in PCMFLASH_MODAL_ALLOWLIST):
+        return "confirm"
+    return "unknown"
 
 
 def _click_dialog_button(parent_hwnd: int, btn_hwnd: int) -> bool:
@@ -808,7 +879,8 @@ class PcmFlashController:
                         self._emit(op_label, child_pct, head_line, {"pcm_progress": child_pct})
                 if ptxt and ptxt not in popup_messages and not m_pct:
                     popup_messages.append(ptxt)
-                if "completed successfully" in low:
+                modal_kind = classify_pcmflash_modal(ptxt)
+                if modal_kind == "completed":
                     completed_ok = True
                     self.capture_screenshot(hwnd, f"{op_label}_completed")
                     ok_btn = pop["buttons"].get("OK")
@@ -826,25 +898,23 @@ class PcmFlashController:
                         "popups": popup_messages,
                         "ignition_off_required": "ignition" in low,
                     }
-                if any(k in low for k in ("error", "fail", "not responding", "incorrect", "not supported", "cannot", "unable", "corrupt", "invalid")):
+                if modal_kind == "abort":
                     self.capture_screenshot(hwnd, f"{op_label}_error")
                     cancel_btn = pop["buttons"].get("No") or pop["buttons"].get("Não") or pop["buttons"].get("Cancel") or pop["buttons"].get("OK")
                     if cancel_btn:
                         _click_dialog_button(pop["hwnd"], cancel_btn)
                     return {
                         "ok": False,
-                        "error": ptxt,
+                        "error": f"Modal bloqueado por segurança: {ptxt}",
                         "log_delta": delta_log,
                         "ecu_info": _parse_pcmflash_log(full_log),
                         "popups": popup_messages,
                     }
-                if auto_confirm_start and any(
-                    k in low for k in ("are you sure", "continue", "switch ignition on", "turn ignition on", "checksum", "fix", "proceed", "write")
-                ):
+                if auto_confirm_start and modal_kind == "confirm":
                     self.capture_screenshot(hwnd, f"{op_label}_confirm")
                     yes_btn = pop["buttons"].get("Yes") or pop["buttons"].get("Sim") or pop["buttons"].get("OK")
                     if yes_btn:
-                        self._emit(op_label, max(last_pct, 12), f"Confirmando modal PCMflash: {ptxt[:120]}", {})
+                        self._emit(op_label, max(last_pct, 12), f"Confirmando modal esperado PCMflash: {ptxt[:120]}", {})
                         _click_dialog_button(pop["hwnd"], yes_btn)
                         time.sleep(0.4)
                         continue

@@ -148,7 +148,14 @@
     function log(msg, color = "#b4c8ea") {
       const d = document.createElement("div");
       const ts = new Date().toLocaleTimeString("pt-BR", { hour12: false });
-      d.innerHTML = `<span style="color:#526687">[${ts}]</span> <span style="color:${color}">${msg}</span>`;
+      const tsSpan = document.createElement("span");
+      tsSpan.style.color = "#526687";
+      tsSpan.textContent = `[${ts}] `;
+      const msgSpan = document.createElement("span");
+      msgSpan.style.color = color;
+      msgSpan.textContent = String(msg ?? "");
+      d.appendChild(tsSpan);
+      d.appendChild(msgSpan);
       logEl.appendChild(d);
       logEl.scrollTop = logEl.scrollHeight;
       while (logEl.children.length > 300) logEl.removeChild(logEl.firstChild);
@@ -184,7 +191,7 @@
           `TX/RX: ${kb} KB | Blocos CRC32: ${st.client_telemetry?.flash_blocks_verified || 0}`;
 
         if (st.recent_logs && st.recent_logs.length > 0) {
-          logEl.innerHTML = "";
+          logEl.textContent = "";
           for (const item of st.recent_logs) {
             log(item, "#a9c6f5");
           }

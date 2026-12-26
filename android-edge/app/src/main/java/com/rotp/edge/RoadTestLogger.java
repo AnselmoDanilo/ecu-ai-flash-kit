@@ -927,8 +927,8 @@ public final class RoadTestLogger {
     private void createAlertChannel() {
         if (Build.VERSION.SDK_INT >= 26) {
             NotificationChannel ch = new NotificationChannel(
-                    ALERT_CHANNEL_ID, "Alertas Críticos Motor Azera", NotificationManager.IMPORTANCE_HIGH);
-            ch.setDescription("Alertas sonoros e vibração em tempo real durante teste de rua do Azera.");
+                    ALERT_CHANNEL_ID, "ECU Critical Safety Alerts", NotificationManager.IMPORTANCE_HIGH);
+            ch.setDescription("Audible and vibration alerts during offline OBD/CAN monitoring.");
             ch.enableVibration(true);
             ch.setVibrationPattern(new long[]{0, 450, 180, 450, 180, 700});
             AudioAttributes aa = new AudioAttributes.Builder()
@@ -965,24 +965,32 @@ public final class RoadTestLogger {
 
     @SuppressWarnings("deprecation")
     private void playAlarmAndVibrate() {
-        try {
-            Vibrator v = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
-            if (v != null && v.hasVibrator()) {
-                long[] pattern = new long[]{0, 500, 150, 500, 150, 800};
-                if (Build.VERSION.SDK_INT >= 26) {
-                    v.vibrate(VibrationEffect.createWaveform(pattern, -1));
-                } else {
-                    v.vibrate(pattern, -1);
+        // Run audio/vibration asynchronously so Thread.sleep NEVER stalls the 50 Hz CAN/OBD telemetry loop
+        Thread audioThread = new Thread(() -> {
+            try {
+                Vibrator v = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+                if (v != null && v.hasVibrator()) {
+                    long[] pattern = new long[]{0, 500, 150, 500, 150, 800};
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        v.vibrate(VibrationEffect.createWaveform(pattern, -1));
+                    } else {
+                        v.vibrate(pattern, -1);
+                    }
                 }
-            }
-        } catch (Exception ignored) { }
-        try {
-            ToneGenerator tg = new ToneGenerator(AudioManager.STREAM_ALARM, 100);
-            for (int i = 0; i < 3; i++) {
-                tg.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 300);
-                Thread.sleep(420);
-            }
-            tg.release();
-        } catch (Exception ignored) { }
+            } catch (Exception ignored) { }
+            try {
+                ToneGenerator tg = new ToneGenerator(AudioManager.STREAM_ALARM, 100);
+                try {
+                    for (int i = 0; i < 3; i++) {
+                        tg.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 300);
+                        Thread.sleep(420);
+                    }
+                } finally {
+                    tg.release();
+                }
+            } catch (Exception ignored) { }
+        }, "ROTP-AlarmAudio");
+        audioThread.setDaemon(true);
+        audioThread.start();
     }
 }

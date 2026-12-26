@@ -11,6 +11,7 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 
 /**
@@ -52,7 +53,8 @@ public final class SimpleWebSocketClient {
         s.setTcpNoDelay(true);
         s.setKeepAlive(true);
         s.connect(new InetSocketAddress(host, port), 3500);
-        s.setSoTimeout(0); // Blocking read loop; heartbeat handles liveness
+        // Bounded read timeout during HTTP 101 handshake so a stalled peer cannot hang forever
+        s.setSoTimeout(5000);
 
         this.socket = s;
         this.out = s.getOutputStream();
@@ -73,22 +75,43 @@ public final class SimpleWebSocketClient {
             out.flush();
         }
 
-        // Read HTTP 101 response headers
+        // Read and validate HTTP 101 response + RFC 6455 Sec-WebSocket-Accept
         String statusLine = readAsciiLine(in);
         if (statusLine == null || !statusLine.contains("101")) {
             close("HTTP handshake rejeitado: " + statusLine);
             throw new IOException("WebSocket handshake failed: " + statusLine);
         }
+        String receivedAccept = "";
         String hdr;
         while ((hdr = readAsciiLine(in)) != null && hdr.length() > 0) {
-            // drain headers
+            int colon = hdr.indexOf(':');
+            if (colon > 0 && hdr.substring(0, colon).trim().equalsIgnoreCase("Sec-WebSocket-Accept")) {
+                receivedAccept = hdr.substring(colon + 1).trim();
+            }
         }
+        String expectedAccept = computeAcceptKey(wsKey);
+        if (expectedAccept.isEmpty() || !expectedAccept.equals(receivedAccept)) {
+            close("Sec-WebSocket-Accept inválido");
+            throw new IOException("WebSocket Sec-WebSocket-Accept mismatch");
+        }
+        // Switch to blocking read only AFTER verified 101 upgrade
+        s.setSoTimeout(0);
 
         listener.onOpen();
 
         readThread = new Thread(() -> readLoop(in), "ROTP-WS-Reader");
         readThread.setPriority(Thread.MAX_PRIORITY - 1);
         readThread.start();
+    }
+
+    private static String computeAcceptKey(String wsKey) {
+        try {
+            MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
+            byte[] digest = sha1.digest((wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(StandardCharsets.US_ASCII));
+            return Base64.encodeToString(digest, Base64.NO_WRAP);
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     private static String readAsciiLine(InputStream in) throws IOException {

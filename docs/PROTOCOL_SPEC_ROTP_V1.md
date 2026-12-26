@@ -10,27 +10,32 @@
 
 ## 2. Five-layer topology
 
+> **Transport note:** The active production bridge (`ROTPBridgeCore.dll` <-> `server/tunnel_hub.py` <-> Android `RotpForegroundService` / WebSerial) exchanges UTF-8 JSON RPC envelopes over loopback HTTP (`127.0.0.1:9254`, protected against browser CSRF headers, requiring `Content-Type: application/json`, and honoring `ROTP_AUTH_TOKEN` via `X-ROTP-Token`) and RFC 6455 WebSocket (`/ws/tunnel`). Plain `ws://` is intended strictly for isolated private LANs; place a TLS reverse proxy (`wss://`) in front of the hub when operating across untrusted networks. The fixed-header binary `ROTPFrame` codec in `protocol/rotp_codec.py` serves as the reference binary framing specification for compact wire implementations.
+
 ```text
 [HOST WORKSTATION (WINDOWS)]
   Flashing Software (PCMflash + USB License Dongle)
         |
-        v  32-bit SAE J2534-1 C API (PassThruOpen / Connect / ReadMsgs / WriteMsgs / Ioctl)
+        v  32-bit SAE J2534-1 C API (PassThruOpen / Connect / ReadMsgs / WriteMsgs / Ioctl / StopMsgFilter)
   Virtual J2534 DLL (ROTPPhoneJ2534.dll -> ROTPBridgeCore.dll)
+   - Monotonic seq_id generation + optional X-ROTP-Token IPC auth
         |
-        v  Loopback HTTP IPC (127.0.0.1:9254 ONLY / TCP_NODELAY)
+        v  Loopback HTTP IPC (127.0.0.1:9254 ONLY / strict application/json / anti-CSRF)
 [RESILIENT HUB SERVER (server/tunnel_hub.py - Port 9254)]
-   - Default READ_ONLY interlock (write_armed=False)
-   - Grace Window (12 s) + Idempotent SeqID deduplication
+   - Unconditional default READ_ONLY interlock (write_armed=False, even in simulator mode)
+   - Filters ISO15765 & Raw CAN ISO-TP across 0x700..0x7EF (incl. 0x7DF/0x7E0/0x7E1) + CCP 0x6A0 write cmds
+   - VBATT write gate >= 12.50 V (configurable via ROTP_MIN_WRITE_VBATT)
+   - Active-flash WebSocket takeover lock (HTTP/WS 1013) + Grace Window (12 s) + SeqID deduplication
    - Optional LAN auth via ROTP_AUTH_TOKEN (Bearer / X-ROTP-Token)
         |
-        v  Multiplexed WebSocket (ws:// on private LAN or wss:// over TLS tunnel)
+        v  Multiplexed WebSocket (ws:// on private LAN or wss:// behind TLS reverse proxy)
 [VEHICLE EDGE NODE (Android ROTP Cockpit or Browser WebSerial)]
-   - Atomic CRC32 validation on flash blocks + RAM zeroization
+   - Atomic per-message CRC32 validation across entire write_msgs batch + RAM zeroization
    - Autonomous UDS TesterPresent (0x3E 0x80) keep-alive against network jitter
    - Local USB CCP Batch Pre-Fetch (ccp_read_chunk, < 1 ms/frame)
    - 64-entry LRU SeqID reply cache (anti-replay)
         |
-        v  USB-OTG CDC-ACM / WebSerial @ 115200 bps (Tactrix "at*" / "ar*" stream)
+        v  USB-OTG CDC-ACM / WebSerial @ 115200 bps (strict Tactrix VID 0x0403 / PID 0xCC4D)
 [TACTRIX OPENPORT 2.0 HARDWARE]
         |
         v  High-Speed CAN 2.0B (ISO 11898 / ISO 15765 @ 500 kbps - OBD-II Pins 6 & 14)
@@ -39,7 +44,7 @@
 
 ---
 
-## 3. Binary frame format (`ROTPFrame`)
+## 3. Reference binary frame format (`ROTPFrame` in `protocol/rotp_codec.py`)
 
 A fixed **16-byte header** followed by the variable payload and a trailing **4-byte IEEE 802.3 CRC32**:
 
@@ -78,5 +83,9 @@ A fixed **16-byte header** followed by the variable payload and a trailing **4-b
 
 ### 4.3. Edge acceleration & safety macros (`0x0201..0x0203`)
 * `0x0201` (`OP_CCP_READ_CHUNK`): batches up to `500` `CCP UPLOAD (0x04)` frames (`2,500 bytes`) locally over USB at the vehicle edge in a single network RTT.
-* `0x0202` (`OP_ATOMIC_FLASH_WRITE`): validates `CRC32` over the full block in RAM prior to CAN transmission; rejects corruption with `ERR_CRC_MISMATCH (0x99)` and zeroes RAM immediately after transmission.
+* `0x0202` (`OP_ATOMIC_FLASH_WRITE`): validates individual `CRC32` values across every frame in a `write_msgs` batch before transmitting frame `0` on CAN; rejects any mismatch atomically (`sent = 0`, `ERR_CRC_MISMATCH = 0x99`) and zeroes RAM buffers immediately after transmission.
 * `0x0203` (`OP_KEEPALIVE_CONFIG`): runs an autonomous edge watchdog transmitting `TesterPresent` (`0x02 0x3E 0x80 0x00 0x00 0x00 0x00 0x00`) during `0x10 0x02` / `0x10 0x03` sessions to prevent `S3_Server` timeouts across brief network pauses.
+
+### 4.4. Known J2534 scope notes
+* `PassThruStopMsgFilter` is forwarded to the edge (`stop_filter` -> `atf<ch> 0 <fid>`) so hardware filter slots on the Tactrix interface are released cleanly.
+* `PassThruStartPeriodicMsg` / `PassThruStopPeriodicMsg` remain local no-ops in the virtual DLL because the edge driver autonomously handles `0x7E0` `TesterPresent` keep-alive; tools or ECUs requiring custom periodic frames on other arbitration IDs (e.g., gateway wake-up frames) should be verified before use.

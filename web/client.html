@@ -163,10 +163,10 @@
     </header>
 
     <div class="safety-banner">
-      <strong>Instruções para o Cliente / Oficina Parceira:</strong>
+      <strong>Instruções:</strong>
       1) Conecte o cabo <strong>Tactrix OpenPort 2.0</strong> na tomada OBD-II do carro e na USB deste notebook. &nbsp;|&nbsp;
       2) Vire a chave de ignição para <strong>ON (painel aceso, motor desligado)</strong>. &nbsp;|&nbsp;
-      3) Clique em <strong>Conectar Cabo USB</strong> abaixo. Seus dados e o mapa do preparador trafegam criptografados em memória RAM com proteção <em>Atomic CRC32</em> e <em>Keep-Alive 0x3E</em> local.
+      3) Clique em <strong>Conectar Cabo USB</strong> e depois em <strong>Conectar Túnel</strong>. Os blocos são validados em RAM com <em>Atomic CRC32</em> e <em>Keep-Alive 0x3E</em> local (use <code>wss://</code>/TLS para criptografia em redes não isoladas).
     </div>
 
     <div class="grid">
@@ -188,13 +188,14 @@
         <h2>2. Túnel com o Preparador (WAN)</h2>
         <div id="wsStatusPill" class="status-pill warn">
           <span class="dot"></span>
-          <span id="wsStatusText">Conectando ao Hub...</span>
+          <span id="wsStatusText">Desconectado (clique para conectar)</span>
         </div>
         <div class="big-metric" id="pingDisplay">-- ms</div>
         <div class="sub-metric" id="jitterDisplay">Jitter: -- ms | Keep-Alive 0x3E: Ativo</div>
         <div class="input-row">
           <input type="text" id="sessionInput" value="ROTP-SESSION-01" placeholder="Código da Sessão" />
         </div>
+        <button class="btn-primary" id="btnConnectWs" style="margin-top:8px;">Conectar Túnel WebSocket</button>
       </div>
 
       <div class="card">
@@ -225,7 +226,14 @@
       const div = document.createElement("div");
       div.className = "log-line";
       const now = new Date().toLocaleTimeString("pt-BR", { hour12: false }) + "." + String(Date.now() % 1000).padStart(3, "0");
-      div.innerHTML = `<span class="ts">[${now}]</span><span style="color:${color}">${msg}</span>`;
+      const tsSpan = document.createElement("span");
+      tsSpan.className = "ts";
+      tsSpan.textContent = `[${now}]`;
+      const msgSpan = document.createElement("span");
+      msgSpan.style.color = color;
+      msgSpan.textContent = String(msg ?? "");
+      div.appendChild(tsSpan);
+      div.appendChild(msgSpan);
       logBox.appendChild(div);
       logBox.scrollTop = logBox.scrollHeight;
       while (logBox.children.length > 250) logBox.removeChild(logBox.firstChild);
@@ -339,12 +347,33 @@
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         document.getElementById("wsStatusPill").className = "status-pill warn";
+        if (ev && ev.code === 1013) {
+          document.getElementById("wsStatusText").textContent = "Rejeitado: outro cliente já ativo";
+          addLog(`Conexão rejeitada pelo Hub (1013): ${ev.reason || "outro cliente ativo"}`, "#ff5252");
+          return;
+        }
         document.getElementById("wsStatusText").textContent = "Reconectando ao Hub...";
-        setTimeout(connectWebSocket, 1500);
+        if (userRequestedConnect) {
+          setTimeout(connectWebSocket, 1500);
+        }
       };
     }
+
+    let userRequestedConnect = false;
+    document.getElementById("btnConnectWs").addEventListener("click", () => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        userRequestedConnect = false;
+        ws.close(1000, "user_disconnect");
+        document.getElementById("btnConnectWs").textContent = "Conectar Túnel WebSocket";
+        document.getElementById("wsStatusText").textContent = "Desconectado";
+      } else {
+        userRequestedConnect = true;
+        document.getElementById("btnConnectWs").textContent = "Desconectar Túnel";
+        connectWebSocket();
+      }
+    });
 
     function sendTelemetry() {
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -376,7 +405,7 @@
       }
     }, 2000);
 
-    connectWebSocket();
+    // Explicit user click required to connect WebSocket (prevents hijacking an active mobile tunnel)
   </script>
 </body>
 </html>

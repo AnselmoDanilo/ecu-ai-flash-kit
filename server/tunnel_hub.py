@@ -63,10 +63,44 @@ DEFAULT_SESSION_CODE = os.environ.get("ROTP_SESSION_CODE", "ROTP-SESSION-01")
 ROTP_AUTH_TOKEN = os.environ.get("ROTP_AUTH_TOKEN", "").strip()
 ROTP_HOST = os.environ.get("ROTP_HOST", "0.0.0.0").strip()
 ROTP_PORT = int(os.environ.get("ROTP_PORT", "9254"))
+MIN_WRITE_VBATT_V = float(os.environ.get("ROTP_MIN_WRITE_VBATT", "12.50"))
 
-# Destructive UDS services blocked when write_armed == False on physical USB
-DESTRUCTIVE_UDS_SIDS = {0x34, 0x36, 0x37}
+# Destructive / state-changing UDS & KWP2000 services blocked whenever write_armed == False
+DESTRUCTIVE_UDS_SIDS = {
+    0x11,  # ECUReset
+    0x28,  # CommunicationControl
+    0x2E,  # WriteDataByIdentifier
+    0x34,  # RequestDownload
+    0x36,  # TransferData
+    0x37,  # RequestTransferExit
+    0x3D,  # WriteMemoryByAddress
+}
+DESTRUCTIVE_CCP_CMDS = {
+    0x03,  # DNLOAD
+    0x10,  # CLEAR_MEMORY
+    0x18,  # PROGRAM
+    0x22,  # PROGRAM_6
+    0x23,  # DNLOAD_6
+}
+PROGRAMMING_SESSION_SUBS = {0x02, 0x85, 0x86, 0x87, 0x92}
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+# Strict schema whitelist for incoming WebSocket client_telemetry payloads (prevents arbitrary key injection)
+TELEMETRY_SCHEMA: dict[str, type] = {
+    "usb_open": bool,
+    "simulated": bool,
+    "fw_version": str,
+    "vbatt_mv": int,
+    "tx_frames": int,
+    "rx_frames": int,
+    "bytes_transferred": int,
+    "flash_blocks_verified": int,
+    "crc_errors_blocked": int,
+    "keepalives_injected": int,
+    "uds_session_mode": int,
+    "phone_battery_pct": int,
+    "wifi_rssi": int,
+}
 
 app = FastAPI(title="ROTP v1.1 — Resilient Tunnel Hub & ECU Flash Cockpit")
 if WEB_DIR.exists():
@@ -86,6 +120,61 @@ def _is_loopback(client_host: str | None) -> bool:
     return (client_host or "") in LOOPBACK_HOSTS
 
 
+def _sanitize_telemetry(msg: dict[str, Any]) -> dict[str, Any]:
+    """Validates and coerces incoming client_telemetry against TELEMETRY_SCHEMA."""
+    clean: dict[str, Any] = {}
+    for k, expected_type in TELEMETRY_SCHEMA.items():
+        if k not in msg or msg[k] is None:
+            continue
+        val = msg[k]
+        try:
+            if expected_type is bool:
+                clean[k] = bool(val)
+            elif expected_type is int:
+                clean[k] = int(val)
+            elif expected_type is str:
+                clean[k] = str(val)[:120]
+        except Exception:
+            continue
+    return clean
+
+
+def _sanitize_id(raw: str, default: str) -> str:
+    cleaned = "".join(ch for ch in (raw or "") if ch.isalnum() or ch in ("-", "_", "."))[:48]
+    return cleaned or default
+
+
+def _check_csrf_browser_headers(request: Request, strict_no_browser: bool = False) -> JSONResponse | None:
+    """Blocks cross-origin browser CSRF attempts (and ALL browser origins on /j2534)."""
+    origin = request.headers.get("origin", "").strip()
+    sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+    sec_fetch_mode = request.headers.get("sec-fetch-mode", "").strip().lower()
+    host = request.headers.get("host", "").strip().lower()
+
+    if strict_no_browser:
+        if origin or sec_fetch_mode or sec_fetch_site:
+            return JSONResponse(
+                {"status": ERR_FAILED, "error": "CSRF guard: /j2534 rejects browser-originated requests."},
+                status_code=403,
+            )
+        ctype = request.headers.get("content-type", "").lower()
+        if "application/json" not in ctype:
+            return JSONResponse(
+                {"status": ERR_FAILED, "error": "Content-Type must be application/json."},
+                status_code=415,
+            )
+        return None
+
+    if sec_fetch_site == "cross-site":
+        return JSONResponse({"ok": False, "error": "CSRF guard: cross-site request rejected."}, status_code=403)
+    if origin:
+        # Allow only same-origin browser calls matching Host header
+        origin_host = origin.split("://", 1)[-1].split("/", 1)[0].lower()
+        if host and origin_host != host:
+            return JSONResponse({"ok": False, "error": "CSRF guard: mismatched Origin rejected."}, status_code=403)
+    return None
+
+
 def _extract_http_token(request: Request) -> str:
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
@@ -97,7 +186,11 @@ def _extract_http_token(request: Request) -> str:
 
 
 def _check_http_auth(request: Request) -> JSONResponse | None:
-    """Enforces ROTP_AUTH_TOKEN when configured (loopback requests bypass only for local tools if no token)."""
+    """Enforces CSRF checks on mutating requests and ROTP_AUTH_TOKEN when configured."""
+    if request.method in ("POST", "PUT", "DELETE", "PATCH"):
+        csrf_err = _check_csrf_browser_headers(request, strict_no_browser=False)
+        if csrf_err:
+            return csrf_err
     if not ROTP_AUTH_TOKEN:
         return None
     supplied = _extract_http_token(request)
@@ -122,10 +215,29 @@ def _check_ws_auth(ws: WebSocket) -> bool:
     return bool(supplied and hmac.compare_digest(supplied, ROTP_AUTH_TOKEN))
 
 
+def _extract_uds_payload(raw: bytes, proto_id: int) -> bytes:
+    """Extracts UDS/KWP service payload for both ISO15765 (ch 6) and Raw CAN ISO-TP (ch 5)."""
+    body = raw[4:]
+    if not body:
+        return b""
+    if proto_id == 5:
+        pci_type = (body[0] & 0xF0) >> 4
+        if pci_type == 0x0:  # Single Frame: [0x0L, SID, ...]
+            return body[1:]
+        if pci_type == 0x1 and len(body) >= 3:  # First Frame: [0x1H, LL, SID, ...]
+            return body[2:]
+        return b""
+    return body
+
+
 def _contains_destructive_uds(req: dict[str, Any]) -> str | None:
-    """Checks if a J2534 write_msgs request attempts UDS Programming/Erase/Download/Transfer."""
+    """
+    Inspects J2534 write_msgs across ISO15765 AND Raw CAN (0x7DF functional broadcast,
+    0x7E0 ECU, 0x7E1 TCU, diagnostic range 0x700..0x7EF, and CCP 0x6A0 write/erase commands).
+    """
     if req.get("op") != "write_msgs":
         return None
+    req_ch = int(req.get("channel_id", 6) or 6)
     for m in req.get("msgs", []):
         b64 = m.get("DataB64") or ""
         if not b64:
@@ -137,15 +249,29 @@ def _contains_destructive_uds(req: dict[str, Any]) -> str | None:
         if len(raw) < 5:
             continue
         can_id = int.from_bytes(raw[:4], "big") & 0x1FFFFFFF
-        if can_id != 0x7E0:
+        proto_id = int(m.get("ProtocolID", req_ch) or req_ch)
+
+        # 1. Bosch CCP write/erase/program commands on 0x6A0 (allow READ: CONNECT/SET_MTA/UPLOAD/SEED/UNLOCK)
+        if can_id == 0x6A0:
+            ccp_cmd = raw[4]
+            if ccp_cmd in DESTRUCTIVE_CCP_CMDS:
+                return f"CCP 0x6A0 cmd=0x{ccp_cmd:02X} (Flash/Memory Write)"
             continue
-        sid = raw[4]
+
+        # 2. UDS/KWP diagnostic range (0x700..0x7EF including 0x7DF functional, 0x7E0 ECU, 0x7E1 TCU)
+        if not (0x700 <= can_id <= 0x7EF):
+            continue
+
+        uds = _extract_uds_payload(raw, proto_id)
+        if not uds:
+            continue
+        sid = uds[0]
         if sid in DESTRUCTIVE_UDS_SIDS:
-            return f"UDS 0x{sid:02X}"
-        if sid == 0x10 and len(raw) >= 6 and ((raw[5] & 0x7F) == 0x02 or raw[5] == 0x85):
-            return f"UDS/KWP 0x10 0x{raw[5]:02X} (ProgrammingSession)"
-        if sid == 0x31 and len(raw) >= 8 and raw[6] == 0xFF and raw[7] == 0x00:
-            return "UDS 0x31 FF00 (FlashErase)"
+            return f"UDS 0x{sid:02X} (CAN 0x{can_id:03X}, proto={proto_id})"
+        if sid == 0x10 and len(uds) >= 2 and ((uds[1] & 0x7F) == 0x02 or uds[1] in PROGRAMMING_SESSION_SUBS):
+            return f"UDS/KWP 0x10 0x{uds[1]:02X} ProgrammingSession (CAN 0x{can_id:03X})"
+        if sid == 0x31 and len(uds) >= 4 and uds[2] == 0xFF and uds[3] in (0x00, 0x01):
+            return f"UDS 0x31 FF{uds[3]:02X} RoutineControl (CAN 0x{can_id:03X})"
     return None
 
 
@@ -282,8 +408,10 @@ class TunnelSessionState:
             return "RED", reasons
 
         yellow_reasons: list[str] = []
-        if vbatt_v < 12.25:
-            yellow_reasons.append(f"Bateria em {vbatt_v:.2f} V (< 12.25 V no pino 16 OBD — conecte carregador p/ Write)")
+        if vbatt_v < MIN_WRITE_VBATT_V:
+            yellow_reasons.append(
+                f"Bateria em {vbatt_v:.2f} V (< {MIN_WRITE_VBATT_V:.2f} V no pino 16 OBD — conecte carregador p/ Write)"
+            )
         if p95 > 15.0:
             yellow_reasons.append(f"RTT p95 elevado ({p95:.1f} ms > 15 ms)")
         if jitter > 5.0:
@@ -429,19 +557,30 @@ async def dispatch_rpc_to_edge(req: dict[str, Any], timeout_s: float = 10.0) -> 
     """
     op = req.get("op", "")
 
-    simulated = bool(STATE.client_telemetry.get("simulated"))
-    if not simulated and not STATE.write_armed:
+    # ALWAYS enforce READ_ONLY interlock whenever write_armed == False —
+    # NEVER trust client-reported "simulated": true to bypass this lock!
+    if not STATE.write_armed:
         blocked_uds = _contains_destructive_uds(req)
         if blocked_uds:
             msg = f"TRAVA READ_ONLY: {blocked_uds} bloqueado (write_armed=False). Arme via Gate GREEN + confirmação."
             STATE.log(msg, level="WARN")
             return {"status": ERR_FAILED, "sent": 0, "error": msg}
 
-    if op == "write_msgs" and "crc32" not in req:
+    # Attach per-message CRC32 to EVERY message in write_msgs (plus top-level msgs[0] compat)
+    if op == "write_msgs":
         msgs = req.get("msgs", [])
-        if msgs and "DataB64" in msgs[0]:
-            raw_bytes = base64.b64decode(msgs[0]["DataB64"])
-            req["crc32"] = zlib.crc32(raw_bytes) & 0xFFFFFFFF
+        if msgs:
+            for idx, m in enumerate(msgs):
+                if "DataB64" in m and "crc32" not in m:
+                    raw_bytes = base64.b64decode(m["DataB64"])
+                    m_crc = zlib.crc32(raw_bytes) & 0xFFFFFFFF
+                    if idx == 0 and "crc32" in req:
+                        # Preserve explicit top-level override (e.g., CRC negative tests)
+                        m["crc32"] = int(req["crc32"]) & 0xFFFFFFFF
+                    else:
+                        m["crc32"] = m_crc
+            if "crc32" not in req and "crc32" in msgs[0]:
+                req["crc32"] = msgs[0]["crc32"]
 
     seq_id = int(req.get("seq_id") or STATE.next_seq())
     req["seq_id"] = seq_id
@@ -614,14 +753,14 @@ async def run_preflight_audit(num_pings: int = 100) -> dict[str, Any]:
 # Web / Dashboard Routes & Authenticated Control Plane
 # =============================================================================
 @app.get("/", response_class=HTMLResponse)
-@app.get("/client", response_class=HTMLResponse)
-async def serve_client_portal() -> FileResponse:
-    return FileResponse(WEB_DIR / "client.html")
-
-
 @app.get("/tuner", response_class=HTMLResponse)
 async def serve_tuner_dashboard() -> FileResponse:
     return FileResponse(WEB_DIR / "tuner.html")
+
+
+@app.get("/client", response_class=HTMLResponse)
+async def serve_client_portal() -> FileResponse:
+    return FileResponse(WEB_DIR / "client.html")
 
 
 @app.get("/api/status")
@@ -968,7 +1107,7 @@ async def api_control_command(request: Request) -> JSONResponse:
                         STATE.alert_level = "warn"
                         STATE.alert_text = f"SIMULAÇÃO DE ESCRITA ({target['filename']}) — ECU Virtual"
                         await broadcast_status()
-                        wf_resp = await _exec_run_full_workflow()
+                        wf_resp = await _exec_run_full_workflow(from_sim_write=True)
                         wf_data = json.loads(wf_resp.body.decode("utf-8"))
                         STATE.job_progress = 100
                         STATE.job_phase = "Simulação de Escrita Concluída"
@@ -1033,155 +1172,174 @@ async def api_control_command(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "accepted": action, "message": f"Comando '{action}' iniciado no servidor."})
 
 
-async def _exec_run_full_workflow() -> JSONResponse:
-    """Executes the complete 8-stage virtual flash workflow across the ROTP tunnel (Simulator Mode)."""
+async def _exec_run_full_workflow(from_sim_write: bool = False) -> JSONResponse:
+    """Executes the complete 8-stage virtual flash workflow across the ROTP tunnel (Simulator Mode ONLY)."""
     if STATE.client_ws is None:
         return JSONResponse({"ok": False, "summary": "Nenhum cliente conectado ao túnel ROTP."})
+
+    # Safety Guard (B-02): NEVER send simulated Seed/Key, Erase, or ECUReset to a physical vehicle USB!
+    if STATE.client_telemetry.get("usb_open") and not STATE.client_telemetry.get("simulated"):
+        msg = "BLOQUEADO: Tactrix físico conectado (simulated=False). Desconecte ou ative o Simulador antes de rodar o workflow virtual."
+        STATE.log(msg, "WARN")
+        return JSONResponse({"ok": False, "error": msg, "summary": msg}, status_code=409)
+
+    if STATE.flash_active and not from_sim_write:
+        return JSONResponse({"ok": False, "error": "Gravação ativa em andamento."}, status_code=409)
 
     t0 = time.perf_counter()
     steps: list[dict[str, Any]] = []
 
-    if not STATE.client_telemetry.get("usb_open"):
-        await dispatch_rpc_to_edge({"op": "enable_sim_ecu"}, timeout_s=4.0)
+    # Unconditionally command the Edge node to close physical USB and confirm Virtual ECU mode
+    sim_rep = await dispatch_rpc_to_edge({"op": "enable_sim_ecu"}, timeout_s=4.0)
+    if not isinstance(sim_rep, dict) or not sim_rep.get("simulated"):
+        msg = "BLOQUEADO: Cliente de borda não confirmou modo Simulador (enable_sim_ecu)."
+        STATE.log(msg, "WARN")
+        return JSONResponse({"ok": False, "error": msg, "summary": msg}, status_code=409)
+    STATE.client_telemetry["simulated"] = True
 
-    vb = await dispatch_rpc_to_edge({"op": "ioctl", "channel_id": 6, "ioctl_id": 0x03}, timeout_s=4.0)
-    vbatt_v = vb.get("vbatt_mv", 0) / 1000.0
-    steps.append({"stage": "1. Pre-Flight VBATT", "ok": vbatt_v >= 11.8, "detail": f"{vbatt_v:.2f} V"})
+    prev_armed = STATE.write_armed
+    STATE.write_armed = True
+    try:
+        vb = await dispatch_rpc_to_edge({"op": "ioctl", "channel_id": 6, "ioctl_id": 0x03}, timeout_s=4.0)
+        vbatt_v = vb.get("vbatt_mv", 0) / 1000.0
+        steps.append({"stage": "1. Pre-Flight VBATT", "ok": vbatt_v >= 11.8, "detail": f"{vbatt_v:.2f} V"})
 
-    await dispatch_rpc_to_edge({"op": "open"}, timeout_s=4.0)
-    await dispatch_rpc_to_edge({"op": "connect", "protocol": 6, "flags": 0, "baud": 500000}, timeout_s=4.0)
-    await dispatch_rpc_to_edge(
-        {
-            "op": "start_filter",
-            "channel_id": 6,
-            "filter_type": 3,
-            "mask": base64.b64encode(b"\xff\xff\xff\xff").decode(),
-            "pattern": base64.b64encode(b"\x00\x00\x07\xe8").decode(),
-            "flow_control": base64.b64encode(b"\x00\x00\x07\xe0").decode(),
-        },
-        timeout_s=4.0,
-    )
-    await dispatch_rpc_to_edge(
-        {
-            "op": "write_msgs",
-            "channel_id": 6,
-            "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x1a\x80").decode()}],
-        },
-        timeout_s=4.0,
-    )
-    rx_id = await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 800}, timeout_s=4.0)
-    ecu_id_str = ""
-    for m in rx_id.get("msgs", []):
-        raw = base64.b64decode(m.get("DataB64", ""))
-        if len(raw) > 6:
-            ecu_id_str += "".join(chr(b) if 32 <= b <= 126 else "." for b in raw[6:])
-    steps.append({"stage": "2. Identificação ECU (0x1A 0x80)", "ok": "ME17.9.2" in ecu_id_str, "detail": ecu_id_str})
-
-    await dispatch_rpc_to_edge({"op": "connect", "protocol": 5, "flags": 0, "baud": 500000}, timeout_s=4.0)
-    ccp_res = await dispatch_rpc_to_edge({"op": "ccp_read_chunk", "channel_id": 5, "proto": 5, "ctr": 1, "size": 5, "max_bytes": 512}, timeout_s=6.0)
-    ccp_raw = base64.b64decode(ccp_res.get("DataB64", "")) if ccp_res.get("DataB64") else b""
-    steps.append({"stage": "3. Leitura Turbo CCP (0x6A0/0x6A1)", "ok": len(ccp_raw) > 0, "detail": f"{len(ccp_raw)} bytes em 1 RTT"})
-
-    await dispatch_rpc_to_edge({"op": "connect", "protocol": 6, "flags": 0, "baud": 500000}, timeout_s=4.0)
-    await dispatch_rpc_to_edge(
-        {
-            "op": "start_filter",
-            "channel_id": 6,
-            "filter_type": 3,
-            "mask": base64.b64encode(b"\xff\xff\xff\xff").decode(),
-            "pattern": base64.b64encode(b"\x00\x00\x07\xe8").decode(),
-            "flow_control": base64.b64encode(b"\x00\x00\x07\xe0").decode(),
-        },
-        timeout_s=4.0,
-    )
-
-    await dispatch_rpc_to_edge(
-        {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x10\x02").decode()}]},
-        timeout_s=4.0,
-    )
-    await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 600}, timeout_s=4.0)
-
-    await dispatch_rpc_to_edge(
-        {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x27\x01").decode()}]},
-        timeout_s=4.0,
-    )
-    rx_seed = await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 600}, timeout_s=4.0)
-    seed_bytes = b"\x3a\x91\xc4\x55"
-    for m in rx_seed.get("msgs", []):
-        raw = base64.b64decode(m.get("DataB64", ""))
-        if len(raw) >= 10 and raw[4] == 0x67 and raw[5] == 0x01:
-            seed_bytes = raw[6:10]
-    key_bytes = bytes([b ^ 0xA5 for b in seed_bytes])
-    await dispatch_rpc_to_edge(
-        {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x27\x02" + key_bytes).decode()}]},
-        timeout_s=4.0,
-    )
-    rx_key = await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 600}, timeout_s=4.0)
-    unlocked = any(base64.b64decode(m.get("DataB64", ""))[4:6] == b"\x67\x02" for m in rx_key.get("msgs", []))
-    steps.append({"stage": "4. Sessão Prog (0x10) + Seed/Key (0x27)", "ok": unlocked, "detail": f"Seed={seed_bytes.hex().upper()}"})
-
-    await dispatch_rpc_to_edge(
-        {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x31\x01\xff\x00\x01").decode()}]},
-        timeout_s=4.0,
-    )
-    await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 600}, timeout_s=4.0)
-    await dispatch_rpc_to_edge(
-        {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x34\x00\x44\x00\x00\x00\x00\x00\x00\x02\x00").decode()}]},
-        timeout_s=4.0,
-    )
-    await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 600}, timeout_s=4.0)
-
-    bad_res = await dispatch_rpc_to_edge(
-        {
-            "op": "write_msgs",
-            "channel_id": 6,
-            "crc32": 0xDEADBEEF,
-            "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x36\x01" + b"\xaa" * 128).decode()}],
-        },
-        timeout_s=4.0,
-    )
-    crc_shield_ok = bad_res.get("status") in (0x99, 0x07)
-
-    blocks_ok = 0
-    for blk in range(1, 5):
-        payload = bytes([(blk * 17 + i) & 0xFF for i in range(128)])
-        frame = b"\x00\x00\x07\xe0\x36" + bytes([blk]) + payload
-        w = await dispatch_rpc_to_edge(
-            {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(frame).decode()}]},
+        await dispatch_rpc_to_edge({"op": "open"}, timeout_s=4.0)
+        await dispatch_rpc_to_edge({"op": "connect", "protocol": 6, "flags": 0, "baud": 500000}, timeout_s=4.0)
+        await dispatch_rpc_to_edge(
+            {
+                "op": "start_filter",
+                "channel_id": 6,
+                "filter_type": 3,
+                "mask": base64.b64encode(b"\xff\xff\xff\xff").decode(),
+                "pattern": base64.b64encode(b"\x00\x00\x07\xe8").decode(),
+                "flow_control": base64.b64encode(b"\x00\x00\x07\xe0").decode(),
+            },
             timeout_s=4.0,
         )
-        rx_b = await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 600}, timeout_s=4.0)
-        if w.get("status") == 0 and any(base64.b64decode(m.get("DataB64", ""))[4:6] == bytes([0x76, blk]) for m in rx_b.get("msgs", [])):
-            blocks_ok += 1
+        await dispatch_rpc_to_edge(
+            {
+                "op": "write_msgs",
+                "channel_id": 6,
+                "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x1a\x80").decode()}],
+            },
+            timeout_s=4.0,
+        )
+        rx_id = await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 800}, timeout_s=4.0)
+        ecu_id_str = ""
+        for m in rx_id.get("msgs", []):
+            raw = base64.b64decode(m.get("DataB64", ""))
+            if len(raw) > 6:
+                ecu_id_str += "".join(chr(b) if 32 <= b <= 126 else "." for b in raw[6:])
+        steps.append({"stage": "2. Identificação ECU (0x1A 0x80)", "ok": "ME17.9.2" in ecu_id_str, "detail": ecu_id_str})
 
-    steps.append({"stage": "5. Escrita Flash Atômica (0x36) + Escudo CRC32", "ok": crc_shield_ok and blocks_ok == 4, "detail": f"4/4 blocos | CRC bloqueado={crc_shield_ok}"})
+        await dispatch_rpc_to_edge({"op": "connect", "protocol": 5, "flags": 0, "baud": 500000}, timeout_s=4.0)
+        ccp_res = await dispatch_rpc_to_edge({"op": "ccp_read_chunk", "channel_id": 5, "proto": 5, "ctr": 1, "size": 5, "max_bytes": 512}, timeout_s=6.0)
+        ccp_raw = base64.b64decode(ccp_res.get("DataB64", "")) if ccp_res.get("DataB64") else b""
+        steps.append({"stage": "3. Leitura Turbo CCP (0x6A0/0x6A1)", "ok": len(ccp_raw) > 0, "detail": f"{len(ccp_raw)} bytes em 1 RTT"})
 
-    await dispatch_rpc_to_edge(
-        {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x37").decode()}]},
-        timeout_s=4.0,
-    )
-    await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 600}, timeout_s=4.0)
-    await dispatch_rpc_to_edge(
-        {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x31\x01\xff\x01").decode()}]},
-        timeout_s=4.0,
-    )
-    await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 600}, timeout_s=4.0)
-    await dispatch_rpc_to_edge(
-        {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x11\x01").decode()}]},
-        timeout_s=4.0,
-    )
-    await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 600}, timeout_s=4.0)
+        await dispatch_rpc_to_edge({"op": "connect", "protocol": 6, "flags": 0, "baud": 500000}, timeout_s=4.0)
+        await dispatch_rpc_to_edge(
+            {
+                "op": "start_filter",
+                "channel_id": 6,
+                "filter_type": 3,
+                "mask": base64.b64encode(b"\xff\xff\xff\xff").decode(),
+                "pattern": base64.b64encode(b"\x00\x00\x07\xe8").decode(),
+                "flow_control": base64.b64encode(b"\x00\x00\x07\xe0").decode(),
+            },
+            timeout_s=4.0,
+        )
 
-    await dispatch_rpc_to_edge(
-        {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x1a\x87").decode()}]},
-        timeout_s=4.0,
-    )
-    rx_cal = await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 600}, timeout_s=4.0)
-    new_cal = ""
-    for m in rx_cal.get("msgs", []):
-        raw = base64.b64decode(m.get("DataB64", ""))
-        if len(raw) > 6:
-            new_cal += "".join(chr(b) if 32 <= b <= 126 else "." for b in raw[6:])
+        await dispatch_rpc_to_edge(
+            {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x10\x02").decode()}]},
+            timeout_s=4.0,
+        )
+        await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 600}, timeout_s=4.0)
+
+        await dispatch_rpc_to_edge(
+            {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x27\x01").decode()}]},
+            timeout_s=4.0,
+        )
+        rx_seed = await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 600}, timeout_s=4.0)
+        seed_bytes = b"\x3a\x91\xc4\x55"
+        for m in rx_seed.get("msgs", []):
+            raw = base64.b64decode(m.get("DataB64", ""))
+            if len(raw) >= 10 and raw[4] == 0x67 and raw[5] == 0x01:
+                seed_bytes = raw[6:10]
+        key_bytes = bytes([b ^ 0xA5 for b in seed_bytes])
+        await dispatch_rpc_to_edge(
+            {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x27\x02" + key_bytes).decode()}]},
+            timeout_s=4.0,
+        )
+        rx_key = await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 600}, timeout_s=4.0)
+        unlocked = any(base64.b64decode(m.get("DataB64", ""))[4:6] == b"\x67\x02" for m in rx_key.get("msgs", []))
+        steps.append({"stage": "4. Sessão Prog (0x10) + Seed/Key (0x27)", "ok": unlocked, "detail": f"Seed={seed_bytes.hex().upper()}"})
+
+        await dispatch_rpc_to_edge(
+            {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x31\x01\xff\x00\x01").decode()}]},
+            timeout_s=4.0,
+        )
+        await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 600}, timeout_s=4.0)
+        await dispatch_rpc_to_edge(
+            {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x34\x00\x44\x00\x00\x00\x00\x00\x00\x02\x00").decode()}]},
+            timeout_s=4.0,
+        )
+        await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 600}, timeout_s=4.0)
+
+        bad_res = await dispatch_rpc_to_edge(
+            {
+                "op": "write_msgs",
+                "channel_id": 6,
+                "crc32": 0xDEADBEEF,
+                "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x36\x01" + b"\xaa" * 128).decode()}],
+            },
+            timeout_s=4.0,
+        )
+        crc_shield_ok = bad_res.get("status") in (0x99, 0x07)
+
+        blocks_ok = 0
+        for blk in range(1, 5):
+            payload = bytes([(blk * 17 + i) & 0xFF for i in range(128)])
+            frame = b"\x00\x00\x07\xe0\x36" + bytes([blk]) + payload
+            w = await dispatch_rpc_to_edge(
+                {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(frame).decode()}]},
+                timeout_s=4.0,
+            )
+            rx_b = await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 600}, timeout_s=4.0)
+            if w.get("status") == 0 and any(base64.b64decode(m.get("DataB64", ""))[4:6] == bytes([0x76, blk]) for m in rx_b.get("msgs", [])):
+                blocks_ok += 1
+
+        steps.append({"stage": "5. Escrita Flash Atômica (0x36) + Escudo CRC32", "ok": crc_shield_ok and blocks_ok == 4, "detail": f"4/4 blocos | CRC bloqueado={crc_shield_ok}"})
+
+        await dispatch_rpc_to_edge(
+            {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x37").decode()}]},
+            timeout_s=4.0,
+        )
+        await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 600}, timeout_s=4.0)
+        await dispatch_rpc_to_edge(
+            {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x31\x01\xff\x01").decode()}]},
+            timeout_s=4.0,
+        )
+        await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 600}, timeout_s=4.0)
+        await dispatch_rpc_to_edge(
+            {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x11\x01").decode()}]},
+            timeout_s=4.0,
+        )
+        await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 600}, timeout_s=4.0)
+
+        await dispatch_rpc_to_edge(
+            {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x1a\x87").decode()}]},
+            timeout_s=4.0,
+        )
+        rx_cal = await dispatch_rpc_to_edge({"op": "read_msgs", "channel_id": 6, "max_msgs": 4, "timeout": 600}, timeout_s=4.0)
+        new_cal = ""
+        for m in rx_cal.get("msgs", []):
+            raw = base64.b64decode(m.get("DataB64", ""))
+            if len(raw) > 6:
+                new_cal += "".join(chr(b) if 32 <= b <= 126 else "." for b in raw[6:])
+    finally:
+        STATE.write_armed = prev_armed
 
     elapsed = (time.perf_counter() - t0) * 1000.0
     all_ok = all(s["ok"] for s in steps) and len(new_cal) > 0
@@ -1203,7 +1361,10 @@ async def api_run_full_workflow(request: Request) -> JSONResponse:
 async def handle_j2534_http_rpc(request: Request) -> JSONResponse:
     """
     SAE J2534-1 HTTP Loopback RPC Endpoint (consumed ONLY by local ROTPPhoneJ2534.dll on 127.0.0.1).
-    Remote LAN hosts are explicitly rejected to prevent unauthorized J2534 frame injection.
+    Enforces:
+      - Loopback source IP ONLY (HTTP 403 otherwise)
+      - Anti-CSRF: rejects browser Origin / Sec-Fetch-* headers and non-JSON Content-Type (B-04)
+      - Optional ROTP_AUTH_TOKEN when configured
     """
     client_host = request.client.host if request.client else ""
     if not _is_loopback(client_host):
@@ -1212,6 +1373,19 @@ async def handle_j2534_http_rpc(request: Request) -> JSONResponse:
             {"status": ERR_FAILED, "error": "Endpoint /j2534 aceita exclusivamente conexões loopback (127.0.0.1)."},
             status_code=403,
         )
+
+    csrf_err = _check_csrf_browser_headers(request, strict_no_browser=True)
+    if csrf_err:
+        STATE.log("BLOQUEIO SEGURANÇA: tentativa CSRF de navegador em /j2534 bloqueada.", "WARN")
+        return csrf_err
+
+    if ROTP_AUTH_TOKEN:
+        supplied = _extract_http_token(request)
+        if not supplied or not hmac.compare_digest(supplied, ROTP_AUTH_TOKEN):
+            return JSONResponse(
+                {"status": ERR_FAILED, "error": "Não autorizado em /j2534: informe X-ROTP-Token."},
+                status_code=401,
+            )
 
     req = await request.json()
     seq_id = req.get("seq_id")
@@ -1256,9 +1430,29 @@ async def websocket_tunnel_endpoint(ws: WebSocket) -> None:
     if not _check_ws_auth(ws):
         await ws.close(code=1008, reason="Unauthorized")
         return
+
+    incoming_host = ws.client.host if ws.client else "unknown"
+    existing_host = STATE.client_addr.split(":", 1)[0] if ":" in STATE.client_addr else STATE.client_addr
+
+    # Session Hijack Guard (B-06): NEVER let another client steal STATE.client_ws while active/flashing!
+    if STATE.client_ws is not None:
+        if STATE.flash_active:
+            STATE.log(f"BLOQUEIO WS: tentativa de conexão de {incoming_host} rejeitada durante gravação ativa!", "WARN")
+            await ws.close(code=1013, reason="Active ECU flash in progress")
+            return
+        if incoming_host != existing_host:
+            STATE.log(f"BLOQUEIO WS: cliente {incoming_host} rejeitado pois {STATE.client_addr} já está conectado.", "WARN")
+            await ws.close(code=1013, reason="Another edge client is already connected")
+            return
+        # Same host reconnecting (e.g. stale socket after drop): close old socket cleanly first
+        try:
+            await STATE.client_ws.close(code=1000, reason="Replaced by reconnect from same host")
+        except Exception:
+            pass
+
     await ws.accept()
-    session = ws.query_params.get("session", DEFAULT_SESSION_CODE)
-    kind = ws.query_params.get("kind", "android_edge")
+    session = _sanitize_id(ws.query_params.get("session", DEFAULT_SESSION_CODE), DEFAULT_SESSION_CODE)
+    kind = _sanitize_id(ws.query_params.get("kind", "android_edge"), "android_edge")
     STATE.session_code = session
     STATE.client_kind = kind
     STATE.client_addr = f"{ws.client.host}:{ws.client.port}" if ws.client else "unknown"
@@ -1298,7 +1492,7 @@ async def websocket_tunnel_endpoint(ws: WebSocket) -> None:
                 if pfut and not pfut.done():
                     pfut.set_result(True)
             elif mtype == "client_telemetry":
-                STATE.client_telemetry.update(msg)
+                STATE.client_telemetry.update(_sanitize_telemetry(msg))
                 STATE.write_health_cert()
                 await broadcast_status()
             elif mtype == "j2534_rpc_reply":

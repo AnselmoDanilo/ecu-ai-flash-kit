@@ -133,7 +133,13 @@ class SimulatedBoschME1792EdgeClient:
 
         if op in ("open", "enable_simulator", "enable_sim_ecu"):
             self.usb_open = True
-            return {"status": STATUS_NOERROR, "device_id": 1, "fw_version": self.fw_version, "vbatt_mv": self.vbatt_mv}
+            return {
+                "status": STATUS_NOERROR,
+                "device_id": 1,
+                "fw_version": self.fw_version,
+                "vbatt_mv": self.vbatt_mv,
+                "simulated": True,
+            }
         if op == "connect":
             return {"status": STATUS_NOERROR, "channel_id": int(req.get("protocol", 6))}
         if op == "start_filter":
@@ -147,13 +153,20 @@ class SimulatedBoschME1792EdgeClient:
             return {"status": STATUS_NOERROR}
         if op == "write_msgs":
             msgs = req.get("msgs", [])
-            expected_crc = req.get("crc32")
-            for m in msgs:
+            top_crc = req.get("crc32")
+            # Two-phase per-message CRC32 validation (B-08)
+            decoded_frames = []
+            for idx, m in enumerate(msgs):
                 raw = base64.b64decode(m.get("DataB64", ""))
+                expected_crc = m.get("crc32")
+                if expected_crc is None and idx == 0:
+                    expected_crc = top_crc
                 if expected_crc is not None:
                     actual_crc = zlib.crc32(raw) & 0xFFFFFFFF
-                    if actual_crc != int(expected_crc):
-                        return {"status": ERR_CRC_MISMATCH, "error": "CRC32 mismatch blocked at Edge"}
+                    if actual_crc != (int(expected_crc) & 0xFFFFFFFF):
+                        return {"status": ERR_CRC_MISMATCH, "sent": 0, "error": f"CRC32 mismatch blocked at Edge (msg[{idx}])"}
+                decoded_frames.append(raw)
+            for raw in decoded_frames:
                 self.tx_frames += 1
                 self.bytes_transferred += len(raw)
                 can_id = int.from_bytes(raw[:4], "big")
@@ -263,11 +276,24 @@ async def run_all_tests() -> None:
         for st in wf.get("steps", []):
             print(f"[PASS] {st['stage']} -> {st['detail']}")
 
-        await asyncio.to_thread(
+        # After virtual workflow completes, READ_ONLY interlock MUST be restored even in simulator mode (B-01)
+        blocked = await asyncio.to_thread(
             http_post_json,
             "/j2534",
             {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x10\x02").decode()}]},
         )
+        assert blocked.get("status") == 0x07, f"Expected READ_ONLY block after workflow, got: {blocked}"
+
+        # Arm explicitly to verify autonomous Keep-Alive 0x3E 0x80 in Programming Session
+        hub.STATE.write_armed = True
+        try:
+            await asyncio.to_thread(
+                http_post_json,
+                "/j2534",
+                {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x10\x02").decode()}]},
+            )
+        finally:
+            hub.STATE.write_armed = False
         ka_before = edge.keepalives_injected
         await asyncio.sleep(1.1)
         assert edge.keepalives_injected > ka_before, "Keep-Alive autônomo 0x3E não disparou!"

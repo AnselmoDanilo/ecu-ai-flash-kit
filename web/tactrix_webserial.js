@@ -847,62 +847,77 @@ export class TactrixWebSerialDriver {
 
   async writeMsgs(ch, msgs, timeoutMs, expectedCrc32 = null) {
     let sent = 0;
-    for (const m of msgs) {
-      const raw = b64ToBytes(m.DataB64 || "");
-      if (expectedCrc32 !== null && expectedCrc32 !== undefined) {
-        const actualCrc = crc32Bytes(raw);
-        if (actualCrc !== (expectedCrc32 >>> 0)) {
-          raw.fill(0);
-          this.stats.crcErrorsBlocked++;
-          this.lastError = `BLOQUEIO ATOMIC CRC32: Bloco corrompido em trânsito (esperado 0x${(expectedCrc32 >>> 0).toString(16)}, recebido 0x${actualCrc.toString(16)})`;
-          this._emit("error", { message: this.lastError });
-          return { status: ERR_FAILED, sent, error: this.lastError };
-        }
-        this.stats.flashBlocksVerified++;
-      }
-
-      const proto = Number(m.ProtocolID || ch);
-      const txFlags = Number(m.TxFlags || 0);
-      this._lastTxProto = proto;
-      const canId = raw.length >= 4 ? (new DataView(raw.buffer, raw.byteOffset, 4).getUint32(0, false) & 0x1FFFFFFF) : 0;
-
-      if (raw.length >= 5) {
-        const sid = raw[4];
-        if (canId === 0x7E0 && sid === 0x10 && raw.length >= 6) {
-          this.stats.udsSessionMode = raw[5] & 0x7F;
-          this._emit("uds_session", { mode: this.stats.udsSessionMode });
-        }
-        if (canId === 0x7E0 && (sid === 0x34 || sid === 0x36 || sid === 0x37)) {
-          this._emit("flash_write_block", { sid, bytes: raw.length - 4 });
-        }
-        if (canId === 0x6A0 && raw.length >= 12 && sid === 0x02) {
-          const addr = new DataView(raw.buffer, raw.byteOffset + 8, 4).getUint32(0, true);
-          this.ecuMta = addr;
-          this.clientMta = addr;
+    const decodedBatch = [];
+    try {
+      // Phase 1: Atomic CRC32 verification across EVERY message before transmitting any CAN frame!
+      for (let i = 0; i < msgs.length; i++) {
+        const m = msgs[i];
+        const raw = b64ToBytes(m.DataB64 || "");
+        decodedBatch.push(raw);
+        const msgCrc = (m.crc32 !== null && m.crc32 !== undefined)
+          ? (Number(m.crc32) >>> 0)
+          : ((expectedCrc32 !== null && expectedCrc32 !== undefined && i === 0) ? (expectedCrc32 >>> 0) : null);
+        if (msgCrc !== null) {
+          const actualCrc = crc32Bytes(raw);
+          if (actualCrc !== msgCrc) {
+            this.stats.crcErrorsBlocked++;
+            this.lastError = `BLOQUEIO ATOMIC CRC32 [msg ${i}]: esperado 0x${msgCrc.toString(16)}, recebido 0x${actualCrc.toString(16)}`;
+            this._emit("error", { message: this.lastError });
+            return { status: 0x99, sent: 0, error: this.lastError };
+          }
+          this.stats.flashBlocksVerified++;
         }
       }
 
-      const isIsoTp = (ch === CH_ISO15765 && this._fcTxIds.has(canId) && proto === CH_ISO15765);
-      const hwCh = isIsoTp ? CH_ISO15765 : CH_CAN;
-      const cableFlags = isIsoTp ? (txFlags | ISO15765_FRAME_PAD) : (txFlags & ~ISO15765_FRAME_PAD);
+      // Phase 2: Transmit verified batch
+      for (let i = 0; i < msgs.length; i++) {
+        const m = msgs[i];
+        const raw = decodedBatch[i];
+        const proto = Number(m.ProtocolID || ch);
+        const txFlags = Number(m.TxFlags || 0);
+        this._lastTxProto = proto;
+        const canId = raw.length >= 4 ? (new DataView(raw.buffer, raw.byteOffset, 4).getUint32(0, false) & 0x1FFFFFFF) : 0;
 
-      try {
-        const tUs = timeoutMs > 0 ? Math.max(1000000, timeoutMs * 1000) : 2500000;
-        this.stats.lastBusActivityMs = Date.now();
-        await this.cmd(`att${hwCh} ${raw.length} ${cableFlags} ${tUs}`, raw, Math.max(5000, timeoutMs + 2500));
-        sent++;
-        this.stats.txFrames++;
-        this.stats.bytesTransferred += Math.max(0, raw.length - 4);
-        this._emit("can_tx", { canId, len: raw.length - 4, hex: bytesToHex(raw.subarray(4), 20) });
-      } catch (err) {
-        this.lastError = err.message;
-        return { status: ERR_TIMEOUT, sent };
-      } finally {
-        // Ephemeral RAM Zeroization (IP Protection)
-        raw.fill(0);
+        if (raw.length >= 5) {
+          const sid = raw[4];
+          if (canId === 0x7E0 && sid === 0x10 && raw.length >= 6) {
+            this.stats.udsSessionMode = raw[5] & 0x7F;
+            this._emit("uds_session", { mode: this.stats.udsSessionMode });
+          }
+          if (canId === 0x7E0 && (sid === 0x34 || sid === 0x36 || sid === 0x37)) {
+            this._emit("flash_write_block", { sid, bytes: raw.length - 4 });
+          }
+          if (canId === 0x6A0 && raw.length >= 12 && sid === 0x02) {
+            const addr = new DataView(raw.buffer, raw.byteOffset + 8, 4).getUint32(0, true);
+            this.ecuMta = addr;
+            this.clientMta = addr;
+          }
+        }
+
+        const isIsoTp = (ch === CH_ISO15765 && this._fcTxIds.has(canId) && proto === CH_ISO15765);
+        const hwCh = isIsoTp ? CH_ISO15765 : CH_CAN;
+        const cableFlags = isIsoTp ? (txFlags | ISO15765_FRAME_PAD) : (txFlags & ~ISO15765_FRAME_PAD);
+
+        try {
+          const tUs = timeoutMs > 0 ? Math.max(1000000, timeoutMs * 1000) : 2500000;
+          this.stats.lastBusActivityMs = Date.now();
+          await this.cmd(`att${hwCh} ${raw.length} ${cableFlags} ${tUs}`, raw, Math.max(5000, timeoutMs + 2500));
+          sent++;
+          this.stats.txFrames++;
+          this.stats.bytesTransferred += Math.max(0, raw.length - 4);
+          this._emit("can_tx", { canId, len: raw.length - 4, hex: bytesToHex(raw.subarray(4), 20) });
+        } catch (err) {
+          this.lastError = err.message;
+          return { status: ERR_TIMEOUT, sent };
+        }
+      }
+      return { status: STATUS_NOERROR, sent };
+    } finally {
+      // Ephemeral RAM Zeroization across entire batch
+      for (const buf of decodedBatch) {
+        if (buf) buf.fill(0);
       }
     }
-    return { status: STATUS_NOERROR, sent };
   }
 
   async readMsgs(ch, maxMsgs, timeoutMs) {
@@ -1076,6 +1091,11 @@ export class TactrixWebSerialDriver {
       );
     }
     if (op === "stop_filter") {
+      const ch = Number(req.channel_id ?? 6);
+      const fid = Number(req.filter_id ?? -1);
+      if (!this.virtualEcu && this.isOpen && fid >= 0) {
+        try { await this.cmd(`atf${ch} 0 ${fid}`, new Uint8Array(0), 800); } catch (_) {}
+      }
       return { status: STATUS_NOERROR };
     }
     if (op === "ccp_read_chunk") {

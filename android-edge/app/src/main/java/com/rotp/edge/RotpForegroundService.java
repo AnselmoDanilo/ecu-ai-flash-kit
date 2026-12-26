@@ -169,7 +169,7 @@ public final class RotpForegroundService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         Notification notif = buildNotification("ROTP Cockpit ativo — aguardando conexão");
         if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
         } else {
             startForeground(NOTIF_ID, notif);
         }
@@ -180,6 +180,14 @@ public final class RotpForegroundService extends Service {
             stopRoadTest();
         }
         return START_STICKY;
+    }
+
+    @Override
+    public void onTimeout(int startId, int fgsType) {
+        addLog("[WARN] Android foreground service timeout recebido — encerrando de forma limpa.");
+        stopRoadTest();
+        stopTunnel();
+        stopSelf();
     }
 
     @Override

@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Net;
 using System.Text;
+using System.Threading;
 using System.Runtime.InteropServices;
 using System.Web.Script.Serialization;
 using System.Collections.Generic;
@@ -9,7 +10,9 @@ using System.Collections.Generic;
 namespace RotpJ2534 {
     public static class Bridge {
         private static readonly string ServerUrl = ResolveServerUrl();
+        private static readonly string AuthToken = ResolveAuthToken();
         private static volatile string LastErr = "No error";
+        private static int SeqCounter = (int)(DateTime.UtcNow.Ticks & 0x0FFFFFFF) + 1000;
 
         // Strict thread-safety lock: PCMflash calls PassThruIoctl(READ_VBATT / CLEAR)
         // concurrently from a UI thread while PassThruReadMsgs / PassThruWriteMsgs run!
@@ -24,6 +27,11 @@ namespace RotpJ2534 {
             ServicePointManager.DefaultConnectionLimit = 32;
         }
 
+        private static int AllocateSeqId() {
+            int s = Interlocked.Increment(ref SeqCounter) & 0x7FFFFFFF;
+            return s == 0 ? 1 : s;
+        }
+
         private static string ResolveServerUrl() {
             try {
                 string env = Environment.GetEnvironmentVariable("ROTP_HUB_URL");
@@ -32,14 +40,36 @@ namespace RotpJ2534 {
                 if (!string.IsNullOrEmpty(dir)) {
                     string ini = Path.Combine(dir, "rotp_j2534.ini");
                     if (File.Exists(ini)) {
-                        string line = File.ReadAllText(ini, Encoding.UTF8).Trim();
-                        if (line.StartsWith("http://") || line.StartsWith("https://")) {
-                            return line.EndsWith("/") ? line : line + "/";
+                        foreach (string rawLine in File.ReadAllLines(ini, Encoding.UTF8)) {
+                            string line = rawLine.Trim();
+                            if (line.StartsWith("http://") || line.StartsWith("https://")) {
+                                return line.EndsWith("/") ? line : line + "/";
+                            }
                         }
                     }
                 }
             } catch { }
             return "http://127.0.0.1:9254/";
+        }
+
+        private static string ResolveAuthToken() {
+            try {
+                string env = Environment.GetEnvironmentVariable("ROTP_AUTH_TOKEN");
+                if (!string.IsNullOrWhiteSpace(env)) return env.Trim();
+                string dir = Path.GetDirectoryName(typeof(Bridge).Assembly.Location);
+                if (!string.IsNullOrEmpty(dir)) {
+                    string ini = Path.Combine(dir, "rotp_j2534.ini");
+                    if (File.Exists(ini)) {
+                        foreach (string rawLine in File.ReadAllLines(ini, Encoding.UTF8)) {
+                            string line = rawLine.Trim();
+                            if (line.StartsWith("token=", StringComparison.OrdinalIgnoreCase)) {
+                                return line.Substring(6).Trim();
+                            }
+                        }
+                    }
+                }
+            } catch { }
+            return "";
         }
 
         private static Dictionary<string, object> Post(object payload, int timeoutMs = 18000) {
@@ -51,6 +81,9 @@ namespace RotpJ2534 {
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create(ServerUrl);
                 req.Method = "POST";
                 req.ContentType = "application/json";
+                if (!string.IsNullOrEmpty(AuthToken)) {
+                    req.Headers.Add("X-ROTP-Token", AuthToken);
+                }
                 req.ContentLength = bytes.Length;
                 req.KeepAlive = true;
                 req.Timeout = Math.Max(18000, timeoutMs + 16000);
@@ -265,6 +298,7 @@ namespace RotpJ2534 {
                             if (needFetch) {
                                 var cr = Post(new {
                                     op = "ccp_read_chunk",
+                                    seq_id = AllocateSeqId(),
                                     channel_id = channelID,
                                     proto = proto0,
                                     ctr = (int)ctr,
@@ -316,7 +350,7 @@ namespace RotpJ2534 {
                     byte[] data = ExtractMsgData(cur);
                     msgs.Add(new { ProtocolID = proto, TxFlags = txFlags, DataB64 = Convert.ToBase64String(data) });
                 }
-                var r = Post(new { op = "write_msgs", channel_id = channelID, msgs = msgs, timeout = timeout }, Math.Max(timeout, 35000));
+                var r = Post(new { op = "write_msgs", seq_id = AllocateSeqId(), channel_id = channelID, msgs = msgs, timeout = timeout }, Math.Max(timeout, 35000));
                 if (r == null) {
                     Marshal.WriteInt32(pNumMsgs, 0);
                     return 0x08;
@@ -368,7 +402,12 @@ namespace RotpJ2534 {
         }
 
         public static int PassThruStopMsgFilter(int channelID, int filterID) {
-            return 0x00;
+            try {
+                var r = Post(new { op = "stop_filter", channel_id = channelID, filter_id = filterID }, 8000);
+                return r == null ? 0x00 : GetInt(r, "status", 0x00);
+            } catch {
+                return 0x00;
+            }
         }
 
         public static int PassThruSetProgrammingVoltage(int deviceID, int pinNumber, int voltage) {

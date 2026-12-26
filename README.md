@@ -141,13 +141,16 @@ You can run the full test suite on a Windows or Linux machine with no vehicle or
 # 1. Install Python dependencies
 pip install -r requirements.txt
 
-# 2. Run resilience & safety tests (READ_ONLY lock, CRC32 shield, 1.6s Wi-Fi drop recovery, 2.0 MB vs 1.5 MB gate)
+# 2. Run the 14-point security hardening regression suite (B-01..B-14)
+python tests\test_security_hardening.py
+
+# 3. Run resilience & safety tests (READ_ONLY lock, CRC32 shield, 1.6s Wi-Fi drop recovery, 2.0 MB vs 1.5 MB gate)
 python tests\test_rotp_v11_resilience.py
 
-# 3. Run full 8-stage end-to-end workflow against the virtual ECU
+# 4. Run full 8-stage end-to-end workflow against the virtual ECU
 python tests\test_full_remap_workflow.py
 
-# 4. Run the 12-point repository security audit
+# 5. Run the 12-point repository privacy, scope & binary integrity audit
 python scripts\security_audit.py
 ```
 

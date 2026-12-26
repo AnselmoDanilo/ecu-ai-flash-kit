@@ -84,8 +84,8 @@ public final class TactrixUsbDriver {
     private final ArrayDeque<byte[]> ccpDtoQueue = new ArrayDeque<>();
     private volatile boolean inCcpChunk = false;
 
-    private final Map<Integer, ByteArrayOutputStream> isoPartial = new HashMap<>();
-    private final Set<Integer> fcTxIds = new HashSet<>();
+    private final Map<Integer, ByteArrayOutputStream> isoPartial = new ConcurrentHashMap<>();
+    private final Set<Integer> fcTxIds = ConcurrentHashMap.newKeySet();
     private volatile int activeCh = CH_ISO15765;
     private volatile int lastTxProto = CH_ISO15765;
     private final int[] loopback = new int[10];
@@ -141,20 +141,13 @@ public final class TactrixUsbDriver {
     public static UsbDevice findTactrixDevice(UsbManager usbManager) {
         if (usbManager == null) return null;
         HashMap<String, UsbDevice> map = usbManager.getDeviceList();
-        UsbDevice cdcFallback = null;
         for (UsbDevice d : map.values()) {
+            // Strict Tactrix OpenPort 2.0 VID/PID match only (avoid sending ATZ to unrelated CDC devices)
             if (d.getVendorId() == TACTRIX_VID && d.getProductId() == TACTRIX_PID) {
                 return d;
             }
-            for (int i = 0; i < d.getInterfaceCount(); i++) {
-                UsbInterface iface = d.getInterface(i);
-                int cls = iface.getInterfaceClass();
-                if (cls == UsbConstants.USB_CLASS_CDC_DATA || cls == UsbConstants.USB_CLASS_COMM) {
-                    cdcFallback = d;
-                }
-            }
         }
-        return cdcFallback;
+        return null;
     }
 
     public synchronized boolean enableSimulator() {
@@ -682,9 +675,15 @@ public final class TactrixUsbDriver {
                     return resp;
                 }
 
-                case "stop_filter":
+                case "stop_filter": {
+                    int ch = req.optInt("channel_id", CH_ISO15765);
+                    int fid = req.optInt("filter_id", -1);
+                    if (!simulated && open && fid >= 0) {
+                        try { cmd("atf" + ch + " 0 " + fid, new byte[0], 800); } catch (Exception ignored) {}
+                    }
                     resp.put("status", STATUS_NOERROR);
                     return resp;
+                }
 
                 case "write_msgs":
                     return handleWriteMsgs(req);
@@ -744,32 +743,44 @@ public final class TactrixUsbDriver {
         }
         int ch = req.optInt("channel_id", CH_ISO15765);
         int timeoutMs = req.optInt("timeout", 1500);
-        boolean hasCrc = req.has("crc32") && !req.isNull("crc32");
-        long expectedCrc = hasCrc ? (req.optLong("crc32", 0L) & 0xFFFFFFFFL) : -1L;
+        boolean hasTopCrc = req.has("crc32") && !req.isNull("crc32");
+        long topExpectedCrc = hasTopCrc ? (req.optLong("crc32", 0L) & 0xFFFFFFFFL) : -1L;
         JSONArray msgs = req.optJSONArray("msgs");
         int sent = 0;
 
-        if (msgs != null) {
-            for (int i = 0; i < msgs.length(); i++) {
-                JSONObject m = msgs.getJSONObject(i);
-                byte[] raw = Base64.decode(m.optString("DataB64", ""), Base64.DEFAULT);
-                try {
-                    if (hasCrc && i == 0) {
+        if (msgs != null && msgs.length() > 0) {
+            byte[][] decodedBatch = new byte[msgs.length()][];
+            try {
+                // Phase 1: Atomic CRC32 verification across EVERY message before touching the CAN bus!
+                for (int i = 0; i < msgs.length(); i++) {
+                    JSONObject m = msgs.getJSONObject(i);
+                    byte[] raw = Base64.decode(m.optString("DataB64", ""), Base64.DEFAULT);
+                    decodedBatch[i] = raw;
+                    boolean checkThis = (m.has("crc32") && !m.isNull("crc32")) || (hasTopCrc && i == 0);
+                    if (checkThis) {
+                        long expected = (m.has("crc32") && !m.isNull("crc32"))
+                                ? (m.optLong("crc32", 0L) & 0xFFFFFFFFL)
+                                : topExpectedCrc;
                         CRC32 crc = new CRC32();
                         crc.update(raw);
                         long actual = crc.getValue() & 0xFFFFFFFFL;
-                        if (actual != expectedCrc) {
+                        if (actual != expected) {
                             crcErrorsBlocked++;
-                            lastError = String.format("BLOQUEIO ATOMIC CRC32: esperado 0x%08X, recebido 0x%08X", expectedCrc, actual);
+                            lastError = String.format("BLOQUEIO ATOMIC CRC32 [msg %d]: esperado 0x%08X, recebido 0x%08X", i, expected, actual);
                             listener.onDriverLog(lastError);
                             resp.put("status", ERR_CRC_MISMATCH);
-                            resp.put("sent", sent);
+                            resp.put("sent", 0);
                             resp.put("error", lastError);
                             return resp;
                         }
                         flashBlocksVerified++;
                     }
+                }
 
+                // Phase 2: Transmit verified batch
+                for (int i = 0; i < msgs.length(); i++) {
+                    JSONObject m = msgs.getJSONObject(i);
+                    byte[] raw = decodedBatch[i];
                     int proto = m.optInt("ProtocolID", ch);
                     int txFlags = m.optInt("TxFlags", 0);
                     lastTxProto = proto;
@@ -812,9 +823,11 @@ public final class TactrixUsbDriver {
                     sent++;
                     txFrames++;
                     bytesTransferred += Math.max(0, raw.length - 4);
-                } finally {
-                    // Ephemeral RAM Zeroization
-                    Arrays.fill(raw, (byte) 0);
+                }
+            } finally {
+                // Ephemeral RAM Zeroization across entire batch
+                for (byte[] buf : decodedBatch) {
+                    if (buf != null) Arrays.fill(buf, (byte) 0);
                 }
             }
         }
