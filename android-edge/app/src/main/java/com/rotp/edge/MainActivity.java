@@ -593,19 +593,56 @@ public final class MainActivity extends Activity implements RotpForegroundServic
                 + "4. NÃO desligar a chave nem desconectar o cabo durante o processo!";
 
         new AlertDialog.Builder(this)
-                .setTitle(isSim ? "Confirmar Simulação de Escrita" : "CONFIRMAR ESCRITA NA ECU")
+                .setTitle(isSim ? "Confirmar Simulação de Escrita" : "SOLICITAR APROVAÇÃO DE ESCRITA NA ECU")
                 .setMessage(summary)
                 .setNegativeButton("Cancelar", null)
-                .setPositiveButton(isSim ? "RODAR SIMULAÇÃO" : "CONFIRMAR E ESCREVER", (d, w) -> {
+                .setPositiveButton(isSim ? "RODAR SIMULAÇÃO" : "SOLICITAR DESAFIO DE ESCRITA", (d, w) -> {
                     try {
-                        JSONObject p = new JSONObject();
-                        p.put("action", "write_map");
-                        p.put("bin_id", bin.optString("id"));
-                        p.put("expected_sha256", bin.optString("sha256"));
-                        p.put("human_confirmed", true);
-                        sendCmdPayload(p);
+                        if (isSim) {
+                            JSONObject p = new JSONObject();
+                            p.put("action", "write_map");
+                            p.put("bin_id", bin.optString("id"));
+                            p.put("expected_sha256", bin.optString("sha256"));
+                            sendCmdPayload(p);
+                        } else {
+                            // NB-01: 2-step out-of-band physical write approval (F-03)
+                            service.requestWriteApproval(bin.optString("id"), bin.optString("sha256"), (ok, msg) ->
+                                    runOnUiThread(() -> {
+                                        if (!ok) toast(msg);
+                                        else checkPendingWriteApprovalDialog();
+                                    }));
+                        }
                     } catch (Exception ignored) {}
                 })
+                .show();
+    }
+
+    private String lastShownChallengeId = "";
+
+    private void checkPendingWriteApprovalDialog() {
+        if (service == null || isFinishing()) return;
+        JSONObject req = service.getPendingWriteApproval();
+        if (req == null) return;
+        String cid = req.optString("challenge_id", "");
+        if (cid.isEmpty() || cid.equals(lastShownChallengeId)) return;
+        lastShownChallengeId = cid;
+        String code = req.optString("operator_code", "------");
+        String fname = req.optString("bin_filename", "");
+        String shaShort = req.optString("sha256_short", "");
+        String ecuSw = req.optString("ecu_sw", "?");
+        String ecuCal = req.optString("ecu_cal", "?");
+        String msg = "[APROVAÇÃO FÍSICA OUT-OF-BAND]\n\n"
+                + "Código Operador: " + code + "\n"
+                + "Arquivo: " + fname + "\n"
+                + "SHA-256: " + shaShort + "...\n"
+                + "ECU Ao Vivo: " + ecuSw + " / " + ecuCal + "\n\n"
+                + "Deseja autorizar a gravação REAL nesta ECU agora?";
+        new AlertDialog.Builder(this)
+                .setTitle("APROVAR GRAVAÇÃO NA ECU (" + code + ")")
+                .setMessage(msg)
+                .setCancelable(false)
+                .setNegativeButton("NEGAR", (d, w) -> service.sendWriteApprovalDecision(cid, false))
+                .setPositiveButton("APROVAR E GRAVAR", (d, w) -> service.sendWriteApprovalDecision(cid, true))
                 .show();
     }
 
@@ -801,6 +838,8 @@ public final class MainActivity extends Activity implements RotpForegroundServic
         btnClearDtc.setEnabled(canCmd && drv.isOpen());
         btnConnect.setEnabled(!flashActive);
         btnSimToggle.setEnabled(!flashActive);
+        btnUsbScan.setEnabled(!flashActive);
+        checkPendingWriteApprovalDialog();
 
         boolean canWrite = canCmd && drv.isOpen()
                 && ("GREEN".equals(gate) || ("SIM_GREEN".equals(gate) && drv.isSimulated()));

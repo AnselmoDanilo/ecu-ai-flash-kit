@@ -10,9 +10,17 @@ using System.Collections.Generic;
 namespace RotpJ2534 {
     public static class Bridge {
         private static readonly string ServerUrl = ResolveServerUrl();
-        private static readonly string AuthToken = ResolveAuthToken();
+        private static volatile string AuthToken = ResolveAuthToken();
         private static volatile string LastErr = "No error";
-        private static int SeqCounter = (int)(DateTime.UtcNow.Ticks & 0x0FFFFFFF) + 1000;
+        // F-11: Full 31-bit random seed (eliminates 26.8s tick wrap-around collision on process restart)
+        private static int SeqCounter = SeedSeqCounter();
+
+        private static int SeedSeqCounter() {
+            byte[] g = Guid.NewGuid().ToByteArray();
+            int seed = BitConverter.ToInt32(g, 0) ^ BitConverter.ToInt32(g, 4) ^ System.Diagnostics.Process.GetCurrentProcess().Id;
+            seed &= 0x7FFFFFFF;
+            return seed < 1000 ? seed + 1000 : seed;
+        }
 
         // Strict thread-safety lock: PCMflash calls PassThruIoctl(READ_VBATT / CLEAR)
         // concurrently from a UI thread while PassThruReadMsgs / PassThruWriteMsgs run!
@@ -63,9 +71,19 @@ namespace RotpJ2534 {
                         foreach (string rawLine in File.ReadAllLines(ini, Encoding.UTF8)) {
                             string line = rawLine.Trim();
                             if (line.StartsWith("token=", StringComparison.OrdinalIgnoreCase)) {
-                                return line.Substring(6).Trim();
+                                string t = line.Substring(6).Trim();
+                                if (!string.IsNullOrEmpty(t)) return t;
                             }
                         }
+                    }
+                }
+                // F-11: Fallback to Hub's local user-scoped IPC session token file (syncs even if PCMflash was already open)
+                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (!string.IsNullOrEmpty(localApp)) {
+                    string tokFile = Path.Combine(Path.Combine(localApp, "ROTP_J2534"), "session_token");
+                    if (File.Exists(tokFile)) {
+                        string t = File.ReadAllText(tokFile, Encoding.UTF8).Trim();
+                        if (!string.IsNullOrEmpty(t)) return t;
                     }
                 }
             } catch { }
@@ -73,34 +91,51 @@ namespace RotpJ2534 {
         }
 
         private static Dictionary<string, object> Post(object payload, int timeoutMs = 18000) {
-            try {
-                // Fresh serializer per call — JavaScriptSerializer is NOT thread-safe!
-                var json = new JavaScriptSerializer() { MaxJsonLength = 16777216 };
-                string body = json.Serialize(payload);
-                byte[] bytes = Encoding.UTF8.GetBytes(body);
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(ServerUrl);
-                req.Method = "POST";
-                req.ContentType = "application/json";
-                if (!string.IsNullOrEmpty(AuthToken)) {
-                    req.Headers.Add("X-ROTP-Token", AuthToken);
+            // Fresh serializer per call — JavaScriptSerializer is NOT thread-safe!
+            var json = new JavaScriptSerializer() { MaxJsonLength = 16777216 };
+            string body = json.Serialize(payload);
+            byte[] bytes = Encoding.UTF8.GetBytes(body);
+            for (int attempt = 0; attempt < 2; attempt++) {
+                try {
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(ServerUrl);
+                    req.Method = "POST";
+                    req.ContentType = "application/json";
+                    string tok = AuthToken;
+                    if (string.IsNullOrEmpty(tok)) {
+                        tok = ResolveAuthToken();
+                        AuthToken = tok;
+                    }
+                    if (!string.IsNullOrEmpty(tok)) {
+                        req.Headers.Add("X-ROTP-Token", tok);
+                    }
+                    req.ContentLength = bytes.Length;
+                    req.KeepAlive = true;
+                    req.Timeout = Math.Max(18000, timeoutMs + 16000);
+                    req.ReadWriteTimeout = req.Timeout;
+                    req.Proxy = null;
+                    using (Stream s = req.GetRequestStream()) {
+                        s.Write(bytes, 0, bytes.Length);
+                    }
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8)) {
+                        string respStr = sr.ReadToEnd();
+                        return json.Deserialize<Dictionary<string, object>>(respStr);
+                    }
+                } catch (WebException wex) {
+                    var httpResp = wex.Response as HttpWebResponse;
+                    if (attempt == 0 && httpResp != null && httpResp.StatusCode == HttpStatusCode.Unauthorized) {
+                        // Hub may have restarted with a newly generated session token; refresh once and retry
+                        AuthToken = ResolveAuthToken();
+                        continue;
+                    }
+                    LastErr = "ROTP Hub IPC Error: " + wex.Message;
+                    return null;
+                } catch (Exception ex) {
+                    LastErr = "ROTP Hub IPC Error: " + ex.Message;
+                    return null;
                 }
-                req.ContentLength = bytes.Length;
-                req.KeepAlive = true;
-                req.Timeout = Math.Max(18000, timeoutMs + 16000);
-                req.ReadWriteTimeout = req.Timeout;
-                req.Proxy = null;
-                using (Stream s = req.GetRequestStream()) {
-                    s.Write(bytes, 0, bytes.Length);
-                }
-                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8)) {
-                    string respStr = sr.ReadToEnd();
-                    return json.Deserialize<Dictionary<string, object>>(respStr);
-                }
-            } catch (Exception ex) {
-                LastErr = "ROTP Hub IPC Error: " + ex.Message;
-                return null;
             }
+            return null;
         }
 
         private static int GetInt(Dictionary<string, object> d, string key, int defVal) {
@@ -201,15 +236,17 @@ namespace RotpJ2534 {
                 int maxMsgs = Marshal.ReadInt32(pNumMsgs);
                 if (maxMsgs <= 0) return 0x00;
 
-                // Thread-safe drain of local Turbo CCP queue
+                // Thread-safe drain of local Turbo CCP queue (Channel 5 Raw CAN only - NB-11)
                 List<Dictionary<string, object>> localBatch = null;
-                lock (StateLock) {
-                    if (LocalRxQueue.Count > 0) {
-                        int n = Math.Min(maxMsgs, LocalRxQueue.Count);
-                        localBatch = new List<Dictionary<string, object>>(n);
-                        for (int i = 0; i < n; i++) {
-                            var item = LocalRxQueue.Dequeue();
-                            if (item != null) localBatch.Add(item);
+                if (channelID == 5) {
+                    lock (StateLock) {
+                        if (LocalRxQueue.Count > 0) {
+                            int n = Math.Min(maxMsgs, LocalRxQueue.Count);
+                            localBatch = new List<Dictionary<string, object>>(n);
+                            for (int i = 0; i < n; i++) {
+                                var item = LocalRxQueue.Dequeue();
+                                if (item != null) localBatch.Add(item);
+                            }
                         }
                     }
                 }

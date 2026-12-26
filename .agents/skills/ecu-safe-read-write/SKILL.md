@@ -93,19 +93,23 @@ Confirm every check passes:
    - PCMflash Module `[19]` + **`Verify&Fix CRC = ON`**
    - Pre-Flight metrics (`GREEN`, `p95 RTT`, `0%` loss, `VBATT`)
    - Physical check: stabilized charger attached, ignition `ON`, engine `OFF`, accessories off.
-2. **Wait for explicit human confirmation.**
-3. Only after approval, invoke `POST /api/control/command`:
+2. **Request out-of-band human write approval (AI cannot self-approve):**
+   - Call `POST /api/request-write-approval` with `{"bin_id": "<audited_bin_id>", "expected_sha256": "<exact_sha256>"}`.
+   - The Hub validates Gate `GREEN` (fresh fail-closed `READ_VBATT`), a verified original backup in `backups/`, and live physical ECU `SW/Cal` match, then sends a 60-second challenge (`challenge_id` + 6-digit `operator_code`) out-of-band to the physical Android screen and local Hub console (never in the HTTP response).
+3. **Wait for the human operator to approve out-of-band:**
+   - Either the operator taps **Approve** directly on the physical Android device (which dispatches `write_map` automatically), OR the operator reads the 6-digit `operator_code` from the phone/console and exchanges it via `POST /api/approve-write` (`{"challenge_id": "...", "operator_code": "..."}`) for a single-use `approval_token`.
+4. Only with that single-use `approval_token`, invoke `POST /api/control/command`:
    ```json
    {
      "action": "write_map",
      "bin_id": "<audited_bin_id>",
      "expected_sha256": "<exact_sha256>",
-     "human_confirmed": true
+     "approval_token": "<single_use_oob_approval_token>"
    }
    ```
-4. Monitor phase progression:
+5. Monitor phase progression:
    `Erasing area 1` -> `Transfering area 1` -> `Verification` -> `Validation` -> `Completion` -> **`Completed successfully`**.
-5. Confirm the interlock automatically returned to **`write_armed = False` (`READ_ONLY`)**.
+6. Confirm the interlock automatically returned to **`write_armed = False` (`READ_ONLY`)**.
 
 ---
 

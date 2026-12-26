@@ -32,7 +32,7 @@ import tunnel_hub as hub
 
 TEST_PORT = 9256
 HUB_HTTP = f"http://127.0.0.1:{TEST_PORT}"
-HUB_WS = f"ws://127.0.0.1:{TEST_PORT}/ws/tunnel?role=client&session=ROTP-E2E-TEST"
+HUB_WS = f"ws://127.0.0.1:{TEST_PORT}/ws/tunnel?role=client&session=ROTP-E2E-TEST&token={hub.ROTP_AUTH_TOKEN}"
 
 
 class SimulatedBoschME1792EdgeClient:
@@ -234,10 +234,13 @@ class SimulatedBoschME1792EdgeClient:
 
 def http_post_json(path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
     data = json.dumps(payload or {}).encode("utf-8")
+    hdrs = {"Content-Type": "application/json"}
+    if hub.ROTP_AUTH_TOKEN:
+        hdrs["X-ROTP-Token"] = hub.ROTP_AUTH_TOKEN
     req = urllib.request.Request(
         f"{HUB_HTTP}{path}",
         data=data,
-        headers={"Content-Type": "application/json"},
+        headers=hdrs,
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=15.0) as resp:
@@ -252,7 +255,11 @@ async def run_all_tests() -> None:
     for _ in range(40):
         await asyncio.sleep(0.1)
         try:
-            urllib.request.urlopen(f"{HUB_HTTP}/api/status", timeout=1)
+            req_st = urllib.request.Request(
+                f"{HUB_HTTP}/api/status",
+                headers={"X-ROTP-Token": hub.ROTP_AUTH_TOKEN} if hub.ROTP_AUTH_TOKEN else {},
+            )
+            urllib.request.urlopen(req_st, timeout=1)
             break
         except Exception:
             pass
@@ -284,7 +291,8 @@ async def run_all_tests() -> None:
         )
         assert blocked.get("status") == 0x07, f"Expected READ_ONLY block after workflow, got: {blocked}"
 
-        # Arm explicitly to verify autonomous Keep-Alive 0x3E 0x80 in Programming Session
+        # Arm explicitly inside simulated workflow flag to verify autonomous Keep-Alive 0x3E 0x80
+        hub.STATE._sim_workflow_active = True
         hub.STATE.write_armed = True
         try:
             await asyncio.to_thread(
@@ -293,6 +301,7 @@ async def run_all_tests() -> None:
                 {"op": "write_msgs", "channel_id": 6, "msgs": [{"ProtocolID": 6, "TxFlags": 0x40, "DataB64": base64.b64encode(b"\x00\x00\x07\xe0\x10\x02").decode()}]},
             )
         finally:
+            hub.STATE._sim_workflow_active = False
             hub.STATE.write_armed = False
         ka_before = edge.keepalives_injected
         await asyncio.sleep(1.1)

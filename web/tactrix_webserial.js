@@ -405,15 +405,22 @@ export class TactrixWebSerialDriver {
 
     this._isoPartial = new Map();
     this._fcTxIds = new Set();
+    this._filterMap = new Map();
+    this._openChannels = new Set();
     this._activeCh = CH_ISO15765;
     this._lastTxProto = CH_ISO15765;
     this.loopback = { 5: 0, 6: 0 };
     this.nextFilterId = 1;
+    this._writeLock = Promise.resolve();
+    this._kwpProgrammingMode = false;
+    this._suppressNext7E = false;
+    this._longUdsOpUntilMs = 0;
 
     this.ecuMta = null;
     this.clientMta = null;
     this.ecuCtr = 0;
-    this.vbattMv = 12680;
+    // F-14: Initialize to 0 mV on physical hardware (never display fake 12.68 V before reading pin 16)
+    this.vbattMv = 0;
 
     this._streamBuf = new Uint8Array(0);
 
@@ -440,6 +447,7 @@ export class TactrixWebSerialDriver {
    * so the entire WebSerial driver and ROTP v1.0 protocol can be tested without physical hardware.
    */
   async enableVirtualEcuSimulator() {
+    this.vbattMv = 12680;
     this.virtualEcu = new VirtualBoschME1792Ecu((wireBytes) => {
       const merged = new Uint8Array(this._streamBuf.length + wireBytes.length);
       merged.set(this._streamBuf, 0);
@@ -469,7 +477,10 @@ export class TactrixWebSerialDriver {
       throw new Error("Seu navegador não suporta WebSerial. Use Google Chrome ou Microsoft Edge.");
     }
     try {
-      this.port = await navigator.serial.requestPort();
+      // F-07: Strict Tactrix OpenPort 2.0 VID/PID filter (0x0403 / 0xCC4D)
+      this.port = await navigator.serial.requestPort({
+        filters: [{ usbVendorId: 0x0403, usbProductId: 0xCC4D }],
+      });
       await this.openSerialPort();
       return true;
     } catch (err) {
@@ -484,7 +495,15 @@ export class TactrixWebSerialDriver {
     if (!this.port) {
       if ("serial" in navigator) {
         const ports = await navigator.serial.getPorts();
-        if (ports.length > 0) this.port = ports[0];
+        const tactrix = ports.find((p) => {
+          try {
+            const info = p.getInfo ? p.getInfo() : {};
+            return info.usbVendorId === 0x0403 && info.usbProductId === 0xCC4D;
+          } catch (_) {
+            return false;
+          }
+        });
+        if (tactrix) this.port = tactrix;
       }
       if (!this.port) return ERR_DEVICE_NOT_CONNECTED;
     }
@@ -536,18 +555,32 @@ export class TactrixWebSerialDriver {
     try {
       await this.cmd("atz", new Uint8Array(0), 500);
     } catch (_) {}
+    // NB-08: Hardware atz resets all channels and filters — clear local tracking state so next connectChannel opens CH5/CH6 cleanly
+    this._openChannels.clear();
+    this._filterMap.clear();
+    this._fcTxIds.clear();
+    this._isoPartial.clear();
+    this.nextFilterId = 1;
+    this._longUdsOpUntilMs = 0;
+    this._kwpProgrammingMode = false;
     this.stats.udsSessionMode = 0x01;
     this._emit("status", { message: "Sessão J2534 encerrada pelo preparador (cabo pronto)." });
     return STATUS_NOERROR;
   }
 
   async _rawWrite(u8) {
-    if (this.virtualEcu) {
-      this.virtualEcu.receiveFromHost(u8);
-      return;
-    }
-    if (!this.writer) throw new Error("Porta USB WebSerial não está aberta");
-    await this.writer.write(u8);
+    // F-07: Serialize every USB/Virtual write via Promise mutex so concurrent commands never interleave bytes
+    const run = async () => {
+      if (this.virtualEcu) {
+        this.virtualEcu.receiveFromHost(u8);
+        return;
+      }
+      if (!this.writer) throw new Error("Porta USB WebSerial não está aberta");
+      await this.writer.write(u8);
+    };
+    const next = this._writeLock.then(run, run);
+    this._writeLock = next.catch(() => {});
+    return next;
   }
 
   async cmd(line, payload = new Uint8Array(0), timeoutMs = 1800) {
@@ -667,11 +700,11 @@ export class TactrixWebSerialDriver {
     this.stats.lastBusActivityMs = Date.now();
 
     if (status & (ST_TXIND | ST_LOOPBACK)) {
-      if (!this._inCcpChunk && (this.loopback[this._activeCh] || this.loopback[ch])) {
+      if (!this._inCcpChunk && (this.loopback[ch] || this.loopback[this._activeCh])) {
         const full = new Uint8Array(4 + data.length);
         full.set(canIdRaw, 0);
         full.set(data, 4);
-        this._enqueueRx({
+        this._enqueueRx(ch, {
           ProtocolID: ch === CH_CAN ? this._lastTxProto : CH_ISO15765,
           RxStatus: 0x00000001,
           TxFlags: 0,
@@ -699,8 +732,8 @@ export class TactrixWebSerialDriver {
       const fullMsg = new Uint8Array(4 + data.length);
       fullMsg.set(canIdRaw, 0);
       fullMsg.set(data, 4);
-      this._enqueueRx({
-        ProtocolID: this._lastTxProto,
+      this._enqueueRx(CH_CAN, {
+        ProtocolID: CH_CAN,
         RxStatus: 0,
         TxFlags: 0,
         Timestamp: ts,
@@ -709,8 +742,9 @@ export class TactrixWebSerialDriver {
       });
     } else if (ch === CH_ISO15765) {
       if ((status & ST_START) && !(status & ST_END)) {
-        this._isoPartial.set(canId, new Uint8Array(0));
-        this._enqueueRx({
+        // F-12: Preserve initial data payload on ST_START without ST_END
+        this._isoPartial.set(canId, data.length > 0 ? new Uint8Array(data) : new Uint8Array(0));
+        this._enqueueRx(CH_ISO15765, {
           ProtocolID: CH_ISO15765,
           RxStatus: 0x00000002,
           TxFlags: 0,
@@ -724,11 +758,20 @@ export class TactrixWebSerialDriver {
       const part = this._isoPartial.get(canId);
       if (!part) {
         if ((status & ST_END) || status === 0) {
+          if (this._suppressNext7E && canId === 0x7E8 && data.length >= 1 && data[0] === 0x7E) {
+            this._suppressNext7E = false;
+            return;
+          }
+          if (canId === 0x7E8 && data.length >= 3 && data[0] === 0x7F && data[2] === 0x78) {
+            this._longUdsOpUntilMs = Date.now() + 6000;
+          } else if (canId === 0x7E8) {
+            this._longUdsOpUntilMs = 0;
+          }
           const fullMsg = new Uint8Array(4 + data.length);
           fullMsg.set(canIdRaw, 0);
           fullMsg.set(data, 4);
           this._emit("can_rx", { canId, len: data.length, hex: bytesToHex(data, 24) });
-          this._enqueueRx({
+          this._enqueueRx(CH_ISO15765, {
             ProtocolID: CH_ISO15765,
             RxStatus: 0,
             TxFlags: 0,
@@ -747,11 +790,12 @@ export class TactrixWebSerialDriver {
 
       if (status & ST_END) {
         this._isoPartial.delete(canId);
+        if (canId === 0x7E8) this._longUdsOpUntilMs = 0;
         const fullMsg = new Uint8Array(4 + nextPart.length);
         fullMsg.set(canIdRaw, 0);
         fullMsg.set(nextPart, 4);
         this._emit("can_rx", { canId, len: nextPart.length, hex: bytesToHex(nextPart, 24) });
-        this._enqueueRx({
+        this._enqueueRx(CH_ISO15765, {
           ProtocolID: CH_ISO15765,
           RxStatus: 0,
           TxFlags: 0,
@@ -763,8 +807,8 @@ export class TactrixWebSerialDriver {
     }
   }
 
-  _enqueueRx(item) {
-    const q = this._rxQueues[this._activeCh] || this._rxQueues[CH_ISO15765];
+  _enqueueRx(targetCh, item) {
+    const q = this._rxQueues[targetCh] || this._rxQueues[CH_ISO15765];
     q.push(item);
     while (this._rxWaiters.length > 0 && q.length > 0) {
       const w = this._rxWaiters.shift();
@@ -780,21 +824,25 @@ export class TactrixWebSerialDriver {
     const ch = protocolId === CH_ISO15765 ? CH_ISO15765 : (protocolId === CH_CAN ? CH_CAN : protocolId);
     this._activeCh = ch;
     this._lastTxProto = ch;
-    this._fcTxIds.clear();
-    this._isoPartial.clear();
-    this._rxQueues[5] = [];
-    this._rxQueues[6] = [];
-    this._ccpDtoQueue = [];
 
     try {
-      for (const oldCh of [6, 5]) {
-        try { await this.cmd(`atc${oldCh}`, new Uint8Array(0), 400); } catch (_) {}
-      }
       if (ch === CH_ISO15765) {
+        this._fcTxIds.clear();
+        this._isoPartial.clear();
+        this._rxQueues[6] = [];
+        try { await this.cmd("atc6", new Uint8Array(0), 400); } catch (_) {}
         await this.cmd(`ato6 ${flags} ${baud} 0`, new Uint8Array(0), 2000);
-        await this.cmd(`ato5 ${flags} ${baud} 0`, new Uint8Array(0), 2000);
+        this._openChannels.add(CH_ISO15765);
+        if (!this._openChannels.has(CH_CAN)) {
+          await this.cmd(`ato5 ${flags} ${baud} 0`, new Uint8Array(0), 2000);
+          this._openChannels.add(CH_CAN);
+        }
       } else {
+        this._rxQueues[5] = [];
+        this._ccpDtoQueue = [];
+        try { await this.cmd(`atc${ch}`, new Uint8Array(0), 400); } catch (_) {}
         await this.cmd(`ato${ch} ${flags} ${baud} 0`, new Uint8Array(0), 2000);
+        this._openChannels.add(ch);
       }
       this._emit("channel_open", { protocolId, ch, baud });
       return { status: STATUS_NOERROR, channel_id: ch };
@@ -806,11 +854,31 @@ export class TactrixWebSerialDriver {
 
   async disconnectChannel(ch) {
     if (!this.isOpen) return { status: STATUS_NOERROR };
-    for (const c of [6, 5]) {
-      try { await this.cmd(`atc${c}`, new Uint8Array(0), 500); } catch (_) {}
+    if (ch === CH_CAN || ch === CH_ISO15765) {
+      try { await this.cmd(`atc${ch}`, new Uint8Array(0), 500); } catch (_) {}
+      this._openChannels.delete(ch);
+      if (ch === CH_ISO15765) {
+        this._fcTxIds.clear();
+        this._isoPartial.clear();
+        this.stats.udsSessionMode = 0x01;
+        this._kwpProgrammingMode = false;
+        this._longUdsOpUntilMs = 0;
+      }
+      for (const [k, rec] of this._filterMap.entries()) {
+        if (rec.hwCh === ch) this._filterMap.delete(k);
+      }
+    } else {
+      for (const c of [6, 5]) {
+        try { await this.cmd(`atc${c}`, new Uint8Array(0), 500); } catch (_) {}
+      }
+      this._openChannels.clear();
+      this._filterMap.clear();
+      this._fcTxIds.clear();
+      this._isoPartial.clear();
+      this.stats.udsSessionMode = 0x01;
+      this._kwpProgrammingMode = false;
+      this._longUdsOpUntilMs = 0;
     }
-    this._fcTxIds.clear();
-    this.stats.udsSessionMode = 0x01;
     return { status: STATUS_NOERROR };
   }
 
@@ -822,22 +890,35 @@ export class TactrixWebSerialDriver {
       m4.set(b64ToBytes(maskB64).subarray(0, 4));
       p4.set(b64ToBytes(patternB64).subarray(0, 4));
 
+      let hwCh;
+      let fcTxId = null;
+      let arfReply = "";
       if (filterType === 3) {
+        hwCh = CH_ISO15765;
         const f4 = new Uint8Array(4);
         f4.set(b64ToBytes(fcB64).subarray(0, 4));
         const txId = new DataView(f4.buffer).getUint32(0, false) & 0x1FFFFFFF;
+        fcTxId = txId;
         this._fcTxIds.add(txId);
         const payload = new Uint8Array(12);
         payload.set(m4, 0);
         payload.set(p4, 4);
         payload.set(f4, 8);
-        await this.cmd(`atf6 3 ${ISO15765_FRAME_PAD} 4`, payload, 1500);
+        arfReply = await this.cmd(`atf6 3 ${ISO15765_FRAME_PAD} 4`, payload, 1500);
       } else {
+        hwCh = (ch === CH_ISO15765) ? CH_ISO15765 : CH_CAN;
         const payload = new Uint8Array(8);
         payload.set(m4, 0);
         payload.set(p4, 4);
-        await this.cmd(`atf5 ${filterType} 0 4`, payload, 1500);
+        arfReply = await this.cmd(`atf${hwCh} ${filterType} 0 4`, payload, 1500);
       }
+      let hwFilterId = fid;
+      const parts = String(arfReply || "").trim().split(/\s+/);
+      if (parts.length >= 2 && parts[0] === "arf") {
+        const parsed = parseInt(parts[1], 10);
+        if (!Number.isNaN(parsed)) hwFilterId = parsed;
+      }
+      this._filterMap.set(fid, { hwCh, hwFilterId, fcTxId });
       return { status: STATUS_NOERROR, filter_id: fid };
     } catch (err) {
       this.lastError = err.message;
@@ -881,8 +962,27 @@ export class TactrixWebSerialDriver {
         if (raw.length >= 5) {
           const sid = raw[4];
           if (canId === 0x7E0 && sid === 0x10 && raw.length >= 6) {
-            this.stats.udsSessionMode = raw[5] & 0x7F;
+            const subRaw = raw[5];
+            // F-07: Track both UDS and KWP2000 programming sessions (0x85/0x86/0x87/0x92)
+            if (subRaw === 0x85 || subRaw === 0x86 || subRaw === 0x87 || subRaw === 0x92) {
+              this._kwpProgrammingMode = true;
+              this.stats.udsSessionMode = 0x02;
+            } else if (subRaw === 0x81 || subRaw === 0x01) {
+              this._kwpProgrammingMode = false;
+              this.stats.udsSessionMode = 0x01;
+            } else {
+              this._kwpProgrammingMode = false;
+              this.stats.udsSessionMode = subRaw & 0x7F;
+            }
             this._emit("uds_session", { mode: this.stats.udsSessionMode });
+          } else if (canId === 0x7E0 && sid === 0x31) {
+            this._longUdsOpUntilMs = Date.now() + 4500;
+          } else if (canId === 0x7E0 && sid === 0x11) {
+            // F-07: Reset session mode on ECUReset so TesterPresent stops cleanly
+            this.stats.udsSessionMode = 0x01;
+            this._kwpProgrammingMode = false;
+            this._longUdsOpUntilMs = 0;
+            this._emit("uds_session", { mode: 0x01 });
           }
           if (canId === 0x7E0 && (sid === 0x34 || sid === 0x36 || sid === 0x37)) {
             this._emit("flash_write_block", { sid, bytes: raw.length - 4 });
@@ -922,7 +1022,8 @@ export class TactrixWebSerialDriver {
 
   async readMsgs(ch, maxMsgs, timeoutMs) {
     const out = [];
-    const q = this._rxQueues[this._activeCh] || this._rxQueues[CH_ISO15765];
+    const targetCh = (ch === CH_CAN || ch === CH_ISO15765) ? ch : this._activeCh;
+    const q = this._rxQueues[targetCh] || this._rxQueues[CH_ISO15765];
     const deadline = Date.now() + timeoutMs;
 
     while (out.length < maxMsgs) {
@@ -1007,6 +1108,8 @@ export class TactrixWebSerialDriver {
       const b64 = bytesToB64(out.subarray(0, outOff));
       return { status: STATUS_NOERROR, DataB64: b64, data_b64: b64, frames_batched: nFrames };
     } catch (err) {
+      this.ecuMta = null;
+      this.clientMta = null;
       this.lastError = err.message;
       return { status: ERR_TIMEOUT, DataB64: "", data_b64: "" };
     } finally {
@@ -1016,16 +1119,21 @@ export class TactrixWebSerialDriver {
 
   async readVbatt() {
     if (this.isOpen && !this._inCcpChunk) {
+      if (this.virtualEcu) return this.vbattMv;
       try {
         const r = await this.cmd("atr 16", new Uint8Array(0), 1200);
         const p = r.split(/\s+/);
         if (p.length >= 3 && p[0] === "arr") {
           const mv = parseInt(p[2], 10);
-          if (!Number.isNaN(mv) && mv > 5000) {
+          // NB-05: Fail closed — accept 0 mV / <= 5000 mV when OBD-II is unplugged!
+          if (!Number.isNaN(mv) && mv >= 0) {
             this.vbattMv = mv;
+            return this.vbattMv;
           }
         }
       } catch (_) {}
+      this.vbattMv = 0;
+      return 0;
     }
     return this.vbattMv;
   }
@@ -1033,12 +1141,20 @@ export class TactrixWebSerialDriver {
   async _checkUdsKeepAliveGuard() {
     if (!this.isOpen || this._inCcpChunk) return;
     if (this.stats.udsSessionMode === 0x02 || this.stats.udsSessionMode === 0x03) {
-      const idleMs = Date.now() - this.stats.lastBusActivityMs;
+      const now = Date.now();
+      if (now < this._longUdsOpUntilMs) return;
+      const idleMs = now - this.stats.lastBusActivityMs;
       if (idleMs > 1800) {
-        this.stats.lastBusActivityMs = Date.now();
+        this.stats.lastBusActivityMs = now;
         try {
-          const tpRaw = new Uint8Array([0x00, 0x00, 0x07, 0xE0, 0x3E, 0x80]);
-          await this.cmd(`att6 6 ${ISO15765_FRAME_PAD} 500000`, tpRaw, 800);
+          if (this._kwpProgrammingMode) {
+            this._suppressNext7E = true;
+            const tpRaw = new Uint8Array([0x00, 0x00, 0x07, 0xE0, 0x3E]);
+            await this.cmd(`att6 5 ${ISO15765_FRAME_PAD} 500000`, tpRaw, 800);
+          } else {
+            const tpRaw = new Uint8Array([0x00, 0x00, 0x07, 0xE0, 0x3E, 0x80]);
+            await this.cmd(`att6 6 ${ISO15765_FRAME_PAD} 500000`, tpRaw, 800);
+          }
           this.stats.keepAlivesInjected++;
           this._emit("keepalive_injected", { count: this.stats.keepAlivesInjected });
         } catch (_) {}
@@ -1093,7 +1209,14 @@ export class TactrixWebSerialDriver {
     if (op === "stop_filter") {
       const ch = Number(req.channel_id ?? 6);
       const fid = Number(req.filter_id ?? -1);
-      if (!this.virtualEcu && this.isOpen && fid >= 0) {
+      const rec = this._filterMap.get(fid);
+      this._filterMap.delete(fid);
+      if (rec) {
+        if (rec.fcTxId !== null) this._fcTxIds.delete(rec.fcTxId);
+        if (!this.virtualEcu && this.isOpen) {
+          try { await this.cmd(`atf${rec.hwCh} 0 ${rec.hwFilterId}`, new Uint8Array(0), 800); } catch (_) {}
+        }
+      } else if (!this.virtualEcu && this.isOpen && fid >= 0) {
         try { await this.cmd(`atf${ch} 0 ${fid}`, new Uint8Array(0), 800); } catch (_) {}
       }
       return { status: STATUS_NOERROR };

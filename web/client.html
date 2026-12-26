@@ -200,11 +200,11 @@
 
       <div class="card">
         <h2>3. Saúde da Bateria & Barramento CAN</h2>
-        <div id="vbattPill" class="status-pill ok">
+        <div id="vbattPill" class="status-pill warn">
           <span class="dot"></span>
-          <span id="vbattStateText">Tensão OBD-II (Pino 16)</span>
+          <span id="vbattStateText">Tensão OBD-II (Pino 16 — mín. 12.50 V p/ Write)</span>
         </div>
-        <div class="big-metric" id="vbattDisplay">12.60 V</div>
+        <div class="big-metric" id="vbattDisplay">--.-- V</div>
         <div class="sub-metric" id="canStatsDisplay">TX: 0 frames | RX: 0 frames (0 KB)</div>
         <div class="sub-metric" id="flashShieldDisplay" style="margin-top:6px; color:var(--accent);">
           Blocos Flash Verificados (CRC32 + RAM Zero): 0
@@ -271,9 +271,9 @@
         `TX: ${driver.stats.txFrames} frames | RX: ${driver.stats.rxFrames} frames (${kb} KB)`;
       document.getElementById("flashShieldDisplay").textContent =
         `Blocos Flash Verificados (CRC32 + RAM Zero): ${driver.stats.flashBlocksVerified} | Keep-Alives 0x3E: ${driver.stats.keepAlivesInjected}`;
-      const v = (driver.vbattMv / 1000).toFixed(2);
-      document.getElementById("vbattDisplay").textContent = `${v} V`;
-      document.getElementById("vbattPill").className = driver.vbattMv >= 11800 ? "status-pill ok" : "status-pill err";
+      const mv = Number(driver.vbattMv || 0);
+      document.getElementById("vbattDisplay").textContent = mv > 0 ? `${(mv / 1000).toFixed(2)} V` : "--.-- V";
+      document.getElementById("vbattPill").className = mv >= 12500 ? "status-pill ok" : (mv >= 12100 ? "status-pill warn" : "status-pill err");
     }
 
     document.getElementById("btnConnectUsb").addEventListener("click", async () => {
@@ -297,6 +297,19 @@
     let ws = null;
     let lastPingSent = 0;
     let rttHistory = [];
+    // F-07: 64-entry LRU SeqID reply cache + serialized RPC execution queue (anti-replay & USB race guard)
+    const seqReplyCache = new Map();
+    let currentHubBootId = "";
+    let rpcQueue = Promise.resolve();
+
+    function cachePutSeq(seqId, reply) {
+      if (seqReplyCache.has(seqId)) seqReplyCache.delete(seqId);
+      seqReplyCache.set(seqId, reply);
+      while (seqReplyCache.size > 64) {
+        const oldestKey = seqReplyCache.keys().next().value;
+        seqReplyCache.delete(oldestKey);
+      }
+    }
 
     function connectWebSocket() {
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -313,9 +326,18 @@
         sendTelemetry();
       };
 
-      ws.onmessage = async (event) => {
+      ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data);
+          if (msg.type === "hub_hello") {
+            const bootId = String(msg.hub_boot_id || "");
+            if (bootId && bootId !== currentHubBootId) {
+              currentHubBootId = bootId;
+              seqReplyCache.clear();
+              addLog(`Nova sessão Hub (${bootId}): cache SeqID limpo.`, "#00e5ff");
+            }
+            return;
+          }
           if (msg.type === "srv_ping") {
             ws.send(JSON.stringify({ type: "srv_pong", ping_id: msg.ping_id || "", ts: Date.now() }));
             return;
@@ -332,26 +354,64 @@
             return;
           }
 
+          if (msg.type === "write_approval_request") {
+            const code = String(msg.operator_code || "------");
+            const fname = String(msg.bin_filename || "");
+            addLog(`[APPROVAL] Solicitação de escrita: ${fname} | CODIGO OPERADOR: ${code} (aprove em /api/approve-write)`, "#ffab00");
+            return;
+          }
+
           if (msg.type === "j2534_rpc") {
             const req = msg.req || {};
-            const reply = await driver.handleRpcRequest(req);
-            ws.send(JSON.stringify({
-              type: "j2534_rpc_reply",
-              rpc_id: msg.rpc_id,
-              reply,
-            }));
-            updateCounters();
+            const seqId = Number(msg.seq_id || 0);
+            const opName = String(req.op || "");
+            const cacheable = opName === "write_msgs" || opName === "ccp_read_chunk";
+            // Serialize RPC execution so concurrent WS frames never race on WebSerial
+            rpcQueue = rpcQueue.then(async () => {
+              try {
+                let reply = null;
+                if (cacheable && seqId > 0 && seqReplyCache.has(seqId)) {
+                  reply = seqReplyCache.get(seqId);
+                  addLog(`Dedup SeqID=${seqId}: resposta em cache devolvida (anti-duplicação).`, "#ffab00");
+                } else {
+                  reply = await driver.handleRpcRequest(req);
+                  if (cacheable && seqId > 0 && reply && reply.status === 0) {
+                    cachePutSeq(seqId, reply);
+                  }
+                }
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                  ws.send(JSON.stringify({
+                    type: "j2534_rpc_reply",
+                    rpc_id: msg.rpc_id,
+                    seq_id: seqId,
+                    reply,
+                  }));
+                }
+                updateCounters();
+              } catch (err) {
+                addLog(`Erro ao processar comando RPC: ${err.message}`, "#ff5252");
+              }
+            });
           }
         } catch (err) {
-          addLog(`Erro ao processar comando RPC: ${err.message}`, "#ff5252");
+          addLog(`Erro ao decodificar mensagem WS: ${err.message}`, "#ff5252");
         }
       };
 
       ws.onclose = (ev) => {
         document.getElementById("wsStatusPill").className = "status-pill warn";
         if (ev && ev.code === 1013) {
+          userRequestedConnect = false;
+          document.getElementById("btnConnectWs").textContent = "Conectar Túnel WebSocket";
           document.getElementById("wsStatusText").textContent = "Rejeitado: outro cliente já ativo";
           addLog(`Conexão rejeitada pelo Hub (1013): ${ev.reason || "outro cliente ativo"}`, "#ff5252");
+          return;
+        }
+        if (ev && ev.code === 1008) {
+          userRequestedConnect = false;
+          document.getElementById("btnConnectWs").textContent = "Conectar Túnel WebSocket";
+          document.getElementById("wsStatusText").textContent = "Não autorizado (verifique ?token=...)";
+          addLog(`Conexão rejeitada pelo Hub (1008): ${ev.reason || "token inválido"}`, "#ff5252");
           return;
         }
         document.getElementById("wsStatusText").textContent = "Reconectando ao Hub...";
@@ -397,7 +457,8 @@
       if (ws && ws.readyState === WebSocket.OPEN) {
         lastPingSent = Date.now();
         ws.send(JSON.stringify({ type: "ping", client_ts: lastPingSent }));
-        if (driver.isOpen && !driver._inCcpChunk) {
+        // F-07: Never poll atr 16 (readVbatt) during active UDS/KWP programming session (udsSessionMode !== 1)
+        if (driver.isOpen && !driver._inCcpChunk && driver.stats.udsSessionMode === 1) {
           await driver.readVbatt();
           updateCounters();
         }

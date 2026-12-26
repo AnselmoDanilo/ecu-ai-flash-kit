@@ -1,10 +1,20 @@
 #Requires -Version 5.1
+param(
+    [string]$PcmFlashExe = "",
+    [string]$PcmFlashDir = ""
+)
 $ErrorActionPreference = "Stop"
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
     Write-Host "Solicitando permissao de Administrador (UAC)..." -ForegroundColor Yellow
-    Start-Process powershell.exe -Verb RunAs -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath)
+    # NB-10: Quote $PSCommandPath safely for paths containing spaces and forward PCMFLASH_EXE/PCMFLASH_DIR across UAC
+    $fwdExe = if ($PcmFlashExe) { $PcmFlashExe } else { [string]$env:PCMFLASH_EXE }
+    $fwdDir = if ($PcmFlashDir) { $PcmFlashDir } else { [string]$env:PCMFLASH_DIR }
+    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
+    if ($fwdExe) { $argList += @("-PcmFlashExe", "`"$fwdExe`"") }
+    if ($fwdDir) { $argList += @("-PcmFlashDir", "`"$fwdDir`"") }
+    Start-Process powershell.exe -Verb RunAs -ArgumentList $argList
     exit 0
 }
 
@@ -17,6 +27,13 @@ foreach ($f in @("ROTPPhoneJ2534.dll", "ROTPBridgeCore.dll", "TestROTPJ2534.exe"
 }
 $pcmDirs = @("C:\Program Files (x86)\PCMflash", "C:\Program Files\PCMflash", "C:\PCMflash")
 if ($env:PCMFLASH_DIR) { $pcmDirs += $env:PCMFLASH_DIR }
+if ($PcmFlashDir) { $pcmDirs += $PcmFlashDir }
+$effExe = if ($PcmFlashExe) { $PcmFlashExe } else { [string]$env:PCMFLASH_EXE }
+if ($effExe) {
+    $exeParent = Split-Path -Parent $effExe
+    if ($exeParent) { $pcmDirs += $exeParent }
+}
+$pcmDirs = $pcmDirs | Select-Object -Unique
 foreach ($pcmDir in $pcmDirs) {
     if (Test-Path $pcmDir) {
         Copy-Item -Force (Join-Path $src "ROTPBridgeCore.dll") (Join-Path $pcmDir "ROTPBridgeCore.dll")

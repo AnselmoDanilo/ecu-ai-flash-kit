@@ -22,6 +22,7 @@ import hmac
 import json
 import math
 import os
+import secrets
 import socket
 import statistics
 import sys
@@ -59,8 +60,21 @@ EVENTS_LOG_PATH = LOGS_DIR / "rotp_events.jsonl"
 
 GRACE_WINDOW_S = 12.0
 CERT_TTL_S = 60.0
+ECU_ID_TTL_S = float(os.environ.get("ROTP_ECU_ID_TTL", "600.0"))
+WRITE_ARM_TTL_S = float(os.environ.get("ROTP_WRITE_ARM_TTL", "120.0"))
+WRITE_APPROVAL_TTL_S = float(os.environ.get("ROTP_WRITE_APPROVAL_TTL", "60.0"))
 DEFAULT_SESSION_CODE = os.environ.get("ROTP_SESSION_CODE", "ROTP-SESSION-01")
-ROTP_AUTH_TOKEN = os.environ.get("ROTP_AUTH_TOKEN", "").strip()
+ROTP_ALLOW_INSECURE_NO_AUTH = os.environ.get("ROTP_ALLOW_INSECURE_NO_AUTH", "").strip() == "1"
+ROTP_ALLOW_LOOPBACK_EDGE_APPROVAL = os.environ.get("ROTP_ALLOW_LOOPBACK_EDGE_APPROVAL", "").strip() == "1"
+_ENV_AUTH_TOKEN = os.environ.get("ROTP_AUTH_TOKEN", "").strip()
+ROTP_AUTH_TOKEN_AUTO_GENERATED = False
+if _ENV_AUTH_TOKEN:
+    ROTP_AUTH_TOKEN = _ENV_AUTH_TOKEN
+elif ROTP_ALLOW_INSECURE_NO_AUTH:
+    ROTP_AUTH_TOKEN = ""
+else:
+    ROTP_AUTH_TOKEN = secrets.token_urlsafe(24)
+    ROTP_AUTH_TOKEN_AUTO_GENERATED = True
 ROTP_HOST = os.environ.get("ROTP_HOST", "0.0.0.0").strip()
 ROTP_PORT = int(os.environ.get("ROTP_PORT", "9254"))
 MIN_WRITE_VBATT_V = float(os.environ.get("ROTP_MIN_WRITE_VBATT", "12.50"))
@@ -68,19 +82,28 @@ MIN_WRITE_VBATT_V = float(os.environ.get("ROTP_MIN_WRITE_VBATT", "12.50"))
 # Destructive / state-changing UDS & KWP2000 services blocked whenever write_armed == False
 DESTRUCTIVE_UDS_SIDS = {
     0x11,  # ECUReset
+    0x14,  # ClearDiagnosticInformation (blocked in READ_ONLY; allowed only during explicit clear_dtc job)
     0x28,  # CommunicationControl
     0x2E,  # WriteDataByIdentifier
+    0x2F,  # InputOutputControlByIdentifier (actuator override)
+    0x31,  # RoutineControl (ALL OEM & standard routines blocked in READ_ONLY)
     0x34,  # RequestDownload
     0x36,  # TransferData
     0x37,  # RequestTransferExit
     0x3D,  # WriteMemoryByAddress
+    0x85,  # ControlDTCSetting (disables ECU fault monitoring)
 }
-DESTRUCTIVE_CCP_CMDS = {
-    0x03,  # DNLOAD
-    0x10,  # CLEAR_MEMORY
-    0x18,  # PROGRAM
-    0x22,  # PROGRAM_6
-    0x23,  # DNLOAD_6
+# Strict allowlist of read-only Bosch CCP commands permitted on 0x6A0 when write_armed == False
+SAFE_CCP_READ_CMDS = {
+    0x01,  # CONNECT
+    0x02,  # SET_MTA
+    0x04,  # UPLOAD
+    0x07,  # DISCONNECT
+    0x0F,  # SHORT_UP
+    0x12,  # GET_SEED
+    0x13,  # UNLOCK
+    0x17,  # GET_CCP_VERSION
+    0x1B,  # EXCHANGE_ID
 }
 PROGRAMMING_SESSION_SUBS = {0x02, 0x85, 0x86, 0x87, 0x92}
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
@@ -116,6 +139,84 @@ def _detect_local_lan_ip() -> str:
         return "127.0.0.1"
 
 
+def _sync_local_ipc_token_file(token: str) -> Path | None:
+    """Writes active runtime token to a user-local IPC file read by ROTPBridgeCore.dll on 127.0.0.1."""
+    if not token:
+        return None
+    try:
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        base_dir = Path(local_app) / "ROTP_J2534" if local_app else (Path.home() / ".rotp_j2534")
+        base_dir.mkdir(parents=True, exist_ok=True)
+        tok_path = base_dir / "session_token"
+        tok_path.write_text(token, encoding="utf-8")
+        try:
+            os.chmod(tok_path, 0o600)
+        except Exception:
+            pass
+        return tok_path
+    except Exception:
+        return None
+
+
+def _strip_host_port(host_hdr: str) -> str:
+    h = (host_hdr or "").strip().lower()
+    if not h:
+        return ""
+    if h.startswith("["):
+        end = h.find("]")
+        return h[1:end] if end > 0 else h
+    if ":" in h:
+        return h.rsplit(":", 1)[0]
+    return h
+
+
+def _get_allowed_hosts() -> set[str]:
+    """Collects loopback + ALL local IPv4 interface addresses (including Windows Mobile Hotspot) (NB-09)."""
+    allowed = {"127.0.0.1", "localhost", "::1", _detect_local_lan_ip().lower()}
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = str(info[4][0]).strip().lower()
+            if ip:
+                allowed.add(ip)
+    except Exception:
+        pass
+    extra = os.environ.get("ROTP_ALLOWED_HOSTS", "").strip()
+    if extra:
+        for item in extra.split(","):
+            h = _strip_host_port(item)
+            if h:
+                allowed.add(h)
+    return allowed
+
+
+def _has_reverse_proxy_headers(headers: Any) -> bool:
+    """Detects reverse-proxy forwarding headers so /j2534 can never be exposed remotely via local proxy (NB-02)."""
+    for hname in ("x-forwarded-for", "forwarded", "x-real-ip", "x-forwarded-host", "x-forwarded-proto"):
+        if headers.get(hname):
+            return True
+    return False
+
+
+def _effective_peer_host(headers: Any, direct_host: str | None) -> str:
+    """Resolves distinct client peer identity (honoring X-Forwarded-For only when ROTP_TRUST_LOCAL_PROXY=1) (NB-02/R3-03)."""
+    raw_host = (direct_host or "unknown").strip()
+    if _is_loopback(raw_host) and os.environ.get("ROTP_TRUST_LOCAL_PROXY", "").strip() == "1":
+        xff = str(headers.get("x-forwarded-for") or "").strip()
+        if xff:
+            first_hop = xff.split(",")[0].strip()
+            if first_hop:
+                return f"proxy:{first_hop}"
+        xri = str(headers.get("x-real-ip") or "").strip()
+        if xri:
+            return f"proxy:{xri}"
+    return raw_host
+
+
+# Sync local IPC token file immediately on import so both `python server/tunnel_hub.py`
+# and `uvicorn server.tunnel_hub:app` share the active runtime token with ROTPBridgeCore.dll (NB-09).
+_LOCAL_IPC_TOKEN_PATH = _sync_local_ipc_token_file(ROTP_AUTH_TOKEN)
+
+
 def _is_loopback(client_host: str | None) -> bool:
     return (client_host or "") in LOOPBACK_HOSTS
 
@@ -145,11 +246,24 @@ def _sanitize_id(raw: str, default: str) -> str:
 
 
 def _check_csrf_browser_headers(request: Request, strict_no_browser: bool = False) -> JSONResponse | None:
-    """Blocks cross-origin browser CSRF attempts (and ALL browser origins on /j2534)."""
+    """
+    Blocks cross-origin browser CSRF AND DNS Rebinding attacks (F-04):
+      - Validates Host header strictly against local loopback + detected LAN IP
+      - On /j2534 (strict_no_browser=True): rejects ALL browser Origin/Sec-Fetch headers and non-JSON Content-Type
+      - On /api/* mutating requests: rejects cross-site Sec-Fetch-Site and mismatched/untrusted Origin
+    """
     origin = request.headers.get("origin", "").strip()
     sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
     sec_fetch_mode = request.headers.get("sec-fetch-mode", "").strip().lower()
-    host = request.headers.get("host", "").strip().lower()
+    host_raw = request.headers.get("host", "").strip().lower()
+    host_only = _strip_host_port(host_raw)
+    allowed_hosts = _get_allowed_hosts()
+
+    if host_only and host_only not in allowed_hosts:
+        return JSONResponse(
+            {"ok": False, "status": ERR_FAILED, "error": f"DNS Rebinding guard: untrusted Host '{host_only}' rejected."},
+            status_code=403,
+        )
 
     if strict_no_browser:
         if origin or sec_fetch_mode or sec_fetch_site:
@@ -168,10 +282,10 @@ def _check_csrf_browser_headers(request: Request, strict_no_browser: bool = Fals
     if sec_fetch_site == "cross-site":
         return JSONResponse({"ok": False, "error": "CSRF guard: cross-site request rejected."}, status_code=403)
     if origin:
-        # Allow only same-origin browser calls matching Host header
-        origin_host = origin.split("://", 1)[-1].split("/", 1)[0].lower()
-        if host and origin_host != host:
-            return JSONResponse({"ok": False, "error": "CSRF guard: mismatched Origin rejected."}, status_code=403)
+        origin_host_port = origin.split("://", 1)[-1].split("/", 1)[0].lower()
+        origin_host_only = _strip_host_port(origin_host_port)
+        if origin_host_only not in allowed_hosts or (host_raw and origin_host_port != host_raw):
+            return JSONResponse({"ok": False, "error": "CSRF guard: mismatched or untrusted Origin rejected."}, status_code=403)
     return None
 
 
@@ -186,7 +300,13 @@ def _extract_http_token(request: Request) -> str:
 
 
 def _check_http_auth(request: Request) -> JSONResponse | None:
-    """Enforces CSRF checks on mutating requests and ROTP_AUTH_TOKEN when configured."""
+    """Enforces DNS Rebinding + CSRF checks and ROTP_AUTH_TOKEN."""
+    host_only = _strip_host_port(request.headers.get("host", ""))
+    if host_only and host_only not in _get_allowed_hosts():
+        return JSONResponse(
+            {"ok": False, "error": f"DNS Rebinding guard: untrusted Host '{host_only}' rejected."},
+            status_code=403,
+        )
     if request.method in ("POST", "PUT", "DELETE", "PATCH"):
         csrf_err = _check_csrf_browser_headers(request, strict_no_browser=False)
         if csrf_err:
@@ -203,6 +323,18 @@ def _check_http_auth(request: Request) -> JSONResponse | None:
 
 
 def _check_ws_auth(ws: WebSocket) -> bool:
+    allowed = _get_allowed_hosts()
+    host_raw = ws.headers.get("host", "").strip().lower()
+    host_only = _strip_host_port(host_raw)
+    if host_only and host_only not in allowed:
+        return False
+    # NB-09: Validate Origin on WebSocket handshake to prevent CSWSH even if ROTP_ALLOW_INSECURE_NO_AUTH=1
+    origin = ws.headers.get("origin", "").strip()
+    if origin:
+        origin_host_port = origin.split("://", 1)[-1].split("/", 1)[0].lower()
+        origin_host_only = _strip_host_port(origin_host_port)
+        if origin_host_only not in allowed or (host_raw and origin_host_port != host_raw):
+            return False
     if not ROTP_AUTH_TOKEN:
         return True
     supplied = (
@@ -215,25 +347,49 @@ def _check_ws_auth(ws: WebSocket) -> bool:
     return bool(supplied and hmac.compare_digest(supplied, ROTP_AUTH_TOKEN))
 
 
-def _extract_uds_payload(raw: bytes, proto_id: int) -> bytes:
-    """Extracts UDS/KWP service payload for both ISO15765 (ch 6) and Raw CAN ISO-TP (ch 5)."""
+def _extract_uds_candidates(raw: bytes, req_ch: int, msg_proto: int) -> list[bytes]:
+    """
+    Extracts ALL candidate UDS/KWP service payloads defensively (F-05 + NB-03):
+      - Direct ISO15765 payload (raw[4:])
+      - Unconditional Raw CAN ISO-TP PCI decoding for ANY DLC >= 2 (including unpadded DLC < 8!),
+        covering Single Frame (0x0L <SID>...), CAN-FD SF escape (0x00 <DL> <SID>...),
+        12-bit First Frame (0x1H 0xLL <SID>...), and ISO 15765-2:2016 Extended FF >4095B (0x10 0x00 <4B> <SID>...)
+    """
     body = raw[4:]
     if not body:
-        return b""
-    if proto_id == 5:
+        return []
+    candidates: list[bytes] = []
+    if req_ch != 5:
+        candidates.append(body)
+    if len(body) >= 2:
         pci_type = (body[0] & 0xF0) >> 4
-        if pci_type == 0x0:  # Single Frame: [0x0L, SID, ...]
-            return body[1:]
-        if pci_type == 0x1 and len(body) >= 3:  # First Frame: [0x1H, LL, SID, ...]
-            return body[2:]
-        return b""
-    return body
+        if pci_type == 0x0:
+            sf_len = body[0] & 0x0F
+            if 1 <= sf_len <= len(body) - 1:
+                # R3-02: Avoid false-positive 1-byte SF extraction on Channel 6 OBD-II Mode 0x01 PIDs
+                # (e.g. 0x01 0x11 TPS / 0x01 0x2F Fuel / 0x01 0x31 Dist); 0x37 is the sole 1-byte destructive SID.
+                if sf_len >= 2 or req_ch == 5 or msg_proto == 5 or body[1] == 0x37:
+                    candidates.append(body[1 : 1 + sf_len])
+            elif body[0] == 0x00 and len(body) >= 3:
+                candidates.append(body[2:])
+        elif pci_type == 0x1 and len(body) >= 8:
+            # R3-02: Per ISO 15765-2, First Frames ALWAYS have DLC >= 8 (prevents false blocks on 3-byte 0x19 Read DTC)
+            if body[0] == 0x10 and body[1] == 0x00:
+                candidates.append(body[6:])
+            else:
+                candidates.append(body[2:])
+    if not candidates:
+        candidates.append(body)
+    return candidates
 
 
-def _contains_destructive_uds(req: dict[str, Any]) -> str | None:
+def _contains_destructive_uds(req: dict[str, Any], allow_dtc_clear: bool = False) -> str | None:
     """
-    Inspects J2534 write_msgs across ISO15765 AND Raw CAN (0x7DF functional broadcast,
-    0x7E0 ECU, 0x7E1 TCU, diagnostic range 0x700..0x7EF, and CCP 0x6A0 write/erase commands).
+    Inspects J2534 write_msgs across ALL CAN arbitration IDs (F-05 + NB-03):
+      - CCP 0x6A0: strict read-only command allowlist (SAFE_CCP_READ_CMDS)
+      - Non-diagnostic IDs < 0x600: blocked in READ_ONLY (prevents raw powertrain/chassis CAN injection)
+      - Diagnostic 11-bit (0x600..0x7FF, incl. 0x7DF/0x7E0/0x7E1/0x7F0..0x7FF) & 29-bit (> 0x7FF):
+        unconditional direct + ISO-TP PCI inspection for destructive UDS/KWP services.
     """
     if req.get("op") != "write_msgs":
         return None
@@ -249,29 +405,30 @@ def _contains_destructive_uds(req: dict[str, Any]) -> str | None:
         if len(raw) < 5:
             continue
         can_id = int.from_bytes(raw[:4], "big") & 0x1FFFFFFF
-        proto_id = int(m.get("ProtocolID", req_ch) or req_ch)
+        msg_proto = int(m.get("ProtocolID", req_ch) or req_ch)
 
-        # 1. Bosch CCP write/erase/program commands on 0x6A0 (allow READ: CONNECT/SET_MTA/UPLOAD/SEED/UNLOCK)
+        # 1. Bosch CCP on 0x6A0: strict allowlist of read-only commands
         if can_id == 0x6A0:
             ccp_cmd = raw[4]
-            if ccp_cmd in DESTRUCTIVE_CCP_CMDS:
-                return f"CCP 0x6A0 cmd=0x{ccp_cmd:02X} (Flash/Memory Write)"
+            if ccp_cmd not in SAFE_CCP_READ_CMDS:
+                return f"CCP 0x6A0 cmd=0x{ccp_cmd:02X} (blocked in READ_ONLY)"
             continue
 
-        # 2. UDS/KWP diagnostic range (0x700..0x7EF including 0x7DF functional, 0x7E0 ECU, 0x7E1 TCU)
-        if not (0x700 <= can_id <= 0x7EF):
-            continue
+        # 2. Non-diagnostic CAN IDs (< 0x600): block raw bus injection in READ_ONLY
+        if can_id < 0x600:
+            return f"Raw CAN 0x{can_id:03X} non-diagnostic frame (blocked in READ_ONLY)"
 
-        uds = _extract_uds_payload(raw, proto_id)
-        if not uds:
-            continue
-        sid = uds[0]
-        if sid in DESTRUCTIVE_UDS_SIDS:
-            return f"UDS 0x{sid:02X} (CAN 0x{can_id:03X}, proto={proto_id})"
-        if sid == 0x10 and len(uds) >= 2 and ((uds[1] & 0x7F) == 0x02 or uds[1] in PROGRAMMING_SESSION_SUBS):
-            return f"UDS/KWP 0x10 0x{uds[1]:02X} ProgrammingSession (CAN 0x{can_id:03X})"
-        if sid == 0x31 and len(uds) >= 4 and uds[2] == 0xFF and uds[3] in (0x00, 0x01):
-            return f"UDS 0x31 FF{uds[3]:02X} RoutineControl (CAN 0x{can_id:03X})"
+        # 3. Diagnostic 11-bit (0x600..0x7FF) and 29-bit extended (> 0x7FF)
+        for uds in _extract_uds_candidates(raw, req_ch, msg_proto):
+            if not uds:
+                continue
+            sid = uds[0]
+            if sid == 0x14 and allow_dtc_clear:
+                continue
+            if sid in DESTRUCTIVE_UDS_SIDS:
+                return f"UDS 0x{sid:02X} (CAN 0x{can_id:X}, ch={req_ch}, proto={msg_proto})"
+            if sid == 0x10 and len(uds) >= 2 and ((uds[1] & 0x7F) == 0x02 or uds[1] in PROGRAMMING_SESSION_SUBS):
+                return f"UDS/KWP 0x10 0x{uds[1]:02X} ProgrammingSession (CAN 0x{can_id:X})"
     return None
 
 
@@ -322,6 +479,10 @@ class TunnelSessionState:
         self.write_armed_at: float = 0.0
         self.write_armed_reason: str = ""
         self.write_armed_sha256: str = ""
+        self._sim_workflow_active: bool = False
+        self.dtc_clear_allowed: bool = False
+        self.pending_write_approval: dict[str, Any] | None = None
+        self.approved_write_grants: dict[str, dict[str, Any]] = {}
 
         # Server hardware / PCMflash state
         self.dongle_status: dict[str, Any] = {"present": False, "devices": []}
@@ -389,8 +550,8 @@ class TunnelSessionState:
             reasons.append("Interface Tactrix OpenPort 2.0 não conectada (USB-OTG)")
             return "RED", reasons
 
-        if pf["samples"] == 0 or pf_age > 300.0:
-            reasons.append("Execute 'Verificar Túnel (Pre-Flight)' para validar RTT/perda")
+        if pf["samples"] == 0 or pf_age > CERT_TTL_S:
+            reasons.append(f"Execute 'Verificar Túnel (Pre-Flight)' para validar RTT/perda (TTL {int(CERT_TTL_S)}s)")
             return "YELLOW", reasons
 
         loss = float(pf.get("loss_pct") if pf.get("loss_pct") is not None else 100.0)
@@ -428,6 +589,198 @@ class TunnelSessionState:
         if simulated:
             return "SIM_GREEN", ["Modo Simulador ativo — 0% perda, pronto para teste seguro"]
         return "GREEN", [f"Apto p/ Leitura & Escrita (RTT p95={p95:.1f} ms, 0% perda, VBATT={vbatt_v:.2f} V)"]
+
+    def disarm_write(self, reason: str) -> None:
+        """Immediately restores READ_ONLY interlock and clears arming metadata."""
+        if self.write_armed:
+            self.write_armed = False
+            self.write_armed_at = 0.0
+            self.write_armed_reason = ""
+            self.write_armed_sha256 = ""
+            self.log(f"AUTO-DISARM (READ_ONLY): {reason}", "WARN")
+
+    def enforce_arm_invariants(self) -> None:
+        """
+        Ensures write_armed can NEVER survive TTL expiry, simulated->physical transitions,
+        WebSocket disconnects, or Gate drops below GREEN (F-01).
+        """
+        if not self.write_armed or self.flash_active or self._sim_workflow_active:
+            return
+        now = time.time()
+        if self.write_armed_at > 0 and (now - self.write_armed_at) > WRITE_ARM_TTL_S:
+            self.disarm_write(f"TTL de armamento ({int(WRITE_ARM_TTL_S)}s) expirado.")
+            return
+        if self.client_telemetry.get("simulated"):
+            self.disarm_write("write_armed global não é permitido em modo Simulador.")
+            return
+        gate, reasons = self.compute_gate()
+        if gate != "GREEN":
+            self.disarm_write(f"Gate degradou para {gate} ({'; '.join(reasons)}).")
+
+    def has_verified_backup(self, target_path: str | None = None) -> tuple[bool, str]:
+        """Verifies at least one valid original backup binary distinct from target exists in backups/ (F-02/NB-04)."""
+        backups_dir = pcm.BACKUPS_ROOT
+        if not backups_dir.exists():
+            return False, f"Diretório de backups ausente ({backups_dir}). Execute Read Backup antes de gravar."
+        candidates = sorted(backups_dir.rglob("*.bin"))
+        if not candidates:
+            return False, "Nenhum backup original (.bin) encontrado em backups/. Execute Read Backup primeiro."
+        resolved_target = Path(target_path).resolve() if target_path else None
+        for bp in candidates:
+            # R3-01: Allow stock rollback/recovery when the target itself IS a genuine ECU_LIVE_READ_* backup,
+            # while still blocking non-live-read tuned binaries from self-satisfying the backup gate.
+            if resolved_target is not None and bp.resolve() == resolved_target and not bp.name.startswith("ECU_LIVE_READ_"):
+                continue
+            audit = pcm.audit_flash_binary(bp)
+            if audit.get("ok"):
+                return True, f"Backup verificado: {bp.name} (SHA {audit['sha256_short']})"
+        return False, "Nenhum backup original distinto e válido encontrado em backups/. Refaça Read Backup."
+
+    def verify_live_ecu_matches_binary(self, target_bin: dict[str, Any]) -> tuple[bool, str]:
+        """Cross-checks fresh live physical ECU Identification against target binary SW/Cal (F-02/NB-04)."""
+        info = self.ecu_info or {}
+        id_at = float(info.get("identified_at") or 0.0)
+        if not info or id_at <= 0.0:
+            return False, "ECU conectada ainda não foi identificada nesta sessão. Execute 'Identificar ECU' primeiro."
+        if (time.time() - id_at) > ECU_ID_TTL_S:
+            return False, f"Identificação da ECU expirou (> {int(ECU_ID_TTL_S)}s). Execute 'Identificar ECU' novamente."
+        if info.get("simulated"):
+            return False, "Identificação atual veio de um Simulador, não da ECU física conectada."
+        live_sw = str(info.get("sw_version") or "").strip().upper()
+        live_cal = str(info.get("calibration") or "").strip().upper()
+        live_raw = str(info.get("raw_id") or "").strip().upper()
+        combined = f"{live_sw} {live_cal} {live_raw}"
+
+        profile = str(target_bin.get("profile") or "tc1767_me1792").lower()
+        if profile == "tc1767_me1792":
+            exp_sw = pcm.EXPECTED_ECU_SW.upper()
+            exp_cal = pcm.EXPECTED_ECU_CAL.upper()
+            if exp_sw not in combined or exp_cal not in combined:
+                return (
+                    False,
+                    f"BLOQUEADO: ECU ao vivo (SW='{live_sw or '?'}', Cal='{live_cal or '?'}') "
+                    f"não corresponde ao binário ({exp_sw} / {exp_cal}).",
+                )
+            return True, f"ECU ao vivo compatível ({exp_sw} / {exp_cal})."
+
+        if not (live_sw or live_raw):
+            return False, "Identificação ao vivo da ECU está vazia."
+        return True, f"ECU identificada ao vivo ({live_sw or live_raw[:32]})."
+
+    def create_write_approval_challenge(
+        self, bin_id: str, sha256: str, filename: str, ecu_sw: str, ecu_cal: str, edge_ws_id: int = 0
+    ) -> dict[str, Any]:
+        """Creates a short-lived out-of-band human approval challenge bound to active edge WS (F-03/NB-02)."""
+        now = time.time()
+        challenge_id = f"chg_{secrets.token_hex(8)}"
+        operator_code = f"{secrets.randbelow(1000000):06d}"
+        approval_token = secrets.token_urlsafe(24)
+        self.pending_write_approval = {
+            "challenge_id": challenge_id,
+            "operator_code": operator_code,
+            "approval_token": approval_token,
+            "bin_id": bin_id,
+            "sha256": sha256.lower(),
+            "filename": filename,
+            "ecu_sw": ecu_sw,
+            "ecu_cal": ecu_cal,
+            "edge_ws_id": edge_ws_id,
+            "created_at": now,
+            "expires_at": now + WRITE_APPROVAL_TTL_S,
+            "attempts": 0,
+            "approved": False,
+            "approved_via": "",
+        }
+        return self.pending_write_approval
+
+    def approve_write_by_edge(self, challenge_id: str, approved: bool, ws_id: int) -> dict[str, Any] | None:
+        """
+        Processes physical approval/denial sent over the bound Edge WebSocket (Android screen).
+        Clears pending_write_approval immediately so each challenge is strictly single-use (NB-01/NB-02).
+        """
+        ch = self.pending_write_approval
+        if not ch or ch["challenge_id"] != challenge_id:
+            return None
+        if ch.get("edge_ws_id") and ws_id != ch["edge_ws_id"]:
+            self.log(f"BLOQUEIO SEGURANÇA: write_approval_decision de WS diferente rejeitado ({challenge_id}).", "WARN")
+            return None
+        if time.time() > ch["expires_at"]:
+            self.pending_write_approval = None
+            return None
+        self.pending_write_approval = None
+        if not approved:
+            self.log(f"Aprovação de escrita NEGADA fisicamente no dispositivo móvel ({challenge_id}).", "WARN")
+            return {"approved": False}
+        tok = ch["approval_token"]
+        self.approved_write_grants[tok] = {
+            "challenge_id": challenge_id,
+            "bin_id": ch["bin_id"],
+            "sha256": ch["sha256"],
+            "expires_at": ch["expires_at"],
+            "approved_via": "android_edge_ws",
+        }
+        self.log(f"Aprovação física de escrita CONFIRMADA no dispositivo móvel ({challenge_id}).", "WARN")
+        return {
+            "approved": True,
+            "approval_token": tok,
+            "bin_id": ch["bin_id"],
+            "expected_sha256": ch["sha256"],
+        }
+
+    def approve_write_by_code(self, challenge_id: str, operator_code: str) -> tuple[bool, str, str]:
+        """Verifies the out-of-band 6-digit operator code (printed on Hub console / Android screen)."""
+        ch = self.pending_write_approval
+        if not ch or ch["challenge_id"] != challenge_id:
+            return False, "Desafio de aprovação inexistente ou já utilizado.", ""
+        if time.time() > ch["expires_at"]:
+            self.pending_write_approval = None
+            return False, "Desafio de aprovação expirado. Solicite um novo.", ""
+        ch["attempts"] += 1
+        if ch["attempts"] > 3:
+            self.pending_write_approval = None
+            return False, "Número máximo de tentativas excedido. Desafio invalidado.", ""
+        if not hmac.compare_digest(str(operator_code or "").strip(), ch["operator_code"]):
+            return False, "Código de aprovação inválido.", ""
+        ch["approved"] = True
+        ch["approved_via"] = "operator_code"
+        tok = ch["approval_token"]
+        self.approved_write_grants[tok] = {
+            "challenge_id": challenge_id,
+            "bin_id": ch["bin_id"],
+            "sha256": ch["sha256"],
+            "expires_at": ch["expires_at"],
+            "approved_via": "operator_code",
+        }
+        self.pending_write_approval = None
+        self.log(f"Aprovação de escrita confirmada via código out-of-band ({challenge_id}).", "WARN")
+        return True, "Aprovação confirmada (uso único).", tok
+
+    def consume_write_approval(self, approval_token: str, bin_id: str, sha256: str) -> tuple[bool, str]:
+        """Validates and consumes a single-use out-of-band write approval grant (F-03)."""
+        now = time.time()
+        for k in list(self.approved_write_grants.keys()):
+            if now > self.approved_write_grants[k]["expires_at"]:
+                self.approved_write_grants.pop(k, None)
+        tok = str(approval_token or "").strip()
+        if not tok:
+            return (
+                False,
+                "BLOQUEADO (F-03): Aprovação humana out-of-band obrigatória. "
+                "Solicite POST /api/request-write-approval e aprove no celular ou com o código do operador.",
+            )
+        matched_key = None
+        for k in list(self.approved_write_grants.keys()):
+            if hmac.compare_digest(k, tok):
+                matched_key = k
+                break
+        if matched_key is None:
+            return False, "BLOQUEADO: approval_token inválido, expirado ou já consumido."
+        grant = self.approved_write_grants.pop(matched_key)
+        if bin_id and grant["bin_id"] and grant["bin_id"] != bin_id:
+            return False, "BLOQUEADO: approval_token emitido para outro bin_id."
+        if sha256 and grant["sha256"] and grant["sha256"] != sha256.lower():
+            return False, "BLOQUEADO: approval_token emitido para outro SHA-256."
+        return True, f"Aprovação out-of-band válida ({grant['approved_via']})."
 
     def write_health_cert(self) -> dict[str, Any]:
         gate, reasons = self.compute_gate()
@@ -557,12 +910,16 @@ async def dispatch_rpc_to_edge(req: dict[str, Any], timeout_s: float = 10.0) -> 
     """
     op = req.get("op", "")
 
+    # Enforce dynamic arming invariants BEFORE checking write_armed (F-01):
+    # auto-disarms on TTL expiry, gate degradation, or simulated->physical switch.
+    STATE.enforce_arm_invariants()
+
     # ALWAYS enforce READ_ONLY interlock whenever write_armed == False —
     # NEVER trust client-reported "simulated": true to bypass this lock!
     if not STATE.write_armed:
-        blocked_uds = _contains_destructive_uds(req)
+        blocked_uds = _contains_destructive_uds(req, allow_dtc_clear=STATE.dtc_clear_allowed)
         if blocked_uds:
-            msg = f"TRAVA READ_ONLY: {blocked_uds} bloqueado (write_armed=False). Arme via Gate GREEN + confirmação."
+            msg = f"TRAVA READ_ONLY: {blocked_uds} bloqueado (write_armed=False). Arme via Gate GREEN + aprovação out-of-band."
             STATE.log(msg, level="WARN")
             return {"status": ERR_FAILED, "sent": 0, "error": msg}
 
@@ -705,8 +1062,10 @@ async def run_preflight_audit(num_pings: int = 100) -> dict[str, Any]:
 
     if STATE.client_telemetry.get("usb_open"):
         vb_rep = await dispatch_rpc_to_edge({"op": "ioctl", "channel_id": 6, "ioctl_id": 0x03}, timeout_s=4.0)
-        if isinstance(vb_rep, dict) and vb_rep.get("vbatt_mv"):
-            STATE.client_telemetry["vbatt_mv"] = int(vb_rep["vbatt_mv"])
+        if isinstance(vb_rep, dict) and vb_rep.get("status") == STATUS_NOERROR and "vbatt_mv" in vb_rep and vb_rep["vbatt_mv"] is not None:
+            STATE.client_telemetry["vbatt_mv"] = max(0, int(vb_rep["vbatt_mv"]))
+        else:
+            STATE.client_telemetry["vbatt_mv"] = 0
 
     loss_pct = (lost / max(1, num_pings)) * 100.0
     if rtts:
@@ -795,6 +1154,151 @@ async def api_preflight(request: Request) -> JSONResponse:
     return JSONResponse(cert)
 
 
+async def _refresh_live_vbatt() -> int:
+    """
+    Queries fresh OBD pin-16 VBATT immediately prior to write gates (F-16 + NB-05).
+    FAILS CLOSED to 0 mV if OBD-II is unplugged (0 mV), RPC fails, or response is invalid!
+    """
+    if STATE.client_ws is None or not STATE.client_telemetry.get("usb_open"):
+        STATE.client_telemetry["vbatt_mv"] = 0
+        return 0
+    rep = await dispatch_rpc_to_edge({"op": "ioctl", "channel_id": 6, "ioctl_id": 0x03}, timeout_s=4.0)
+    if isinstance(rep, dict) and rep.get("status") == STATUS_NOERROR and "vbatt_mv" in rep and rep["vbatt_mv"] is not None:
+        mv = max(0, int(rep["vbatt_mv"]))
+        STATE.client_telemetry["vbatt_mv"] = mv
+        return mv
+    STATE.client_telemetry["vbatt_mv"] = 0
+    STATE.log("FAIL-CLOSED VBATT: falha ao ler pino 16 OBD — tensão zerada para 0 mV.", "WARN")
+    return 0
+
+
+def _edge_peer_is_loopback(addr_override: str | None = None) -> bool:
+    """Safely detects loopback peers across IPv4, IPv6 ('::1', '[::1]:port', '::1:port'), and 'proxy:' prefixes (R3-03)."""
+    peer = (addr_override if addr_override is not None else STATE.client_addr).strip().lower()
+    if peer.startswith("proxy:"):
+        peer = peer[6:].strip()
+    if peer.startswith("["):
+        end = peer.find("]")
+        peer = peer[1:end] if end > 0 else peer
+    elif peer.startswith("::1:") or peer == "::1":
+        peer = "::1"
+    elif peer.count(":") == 1:
+        peer = peer.split(":", 1)[0]
+    return _is_loopback(peer)
+
+
+@app.post("/api/request-write-approval")
+async def api_request_write_approval(request: Request) -> JSONResponse:
+    """
+    Step 1 of Out-of-Band Human Write Approval (F-03 / NB-01 / NB-02).
+    Validates Gate GREEN (fresh fail-closed VBATT), binary audit, live ECU identity match, and verified backup,
+    then dispatches a 60s challenge to the physical Android screen (non-loopback) and local Hub console.
+    NEVER returns the operator_code or approval_token in this HTTP response.
+    """
+    auth_err = _check_http_auth(request)
+    if auth_err:
+        return auth_err
+    body = await request.json()
+    bin_id = str(body.get("bin_id", "")).strip()
+    expected_sha = str(body.get("expected_sha256", "")).strip().lower()
+    trigger_write = bool(body.get("auto_write_on_edge_approve", False))
+
+    STATE.refresh_host_inventory()
+    target = next((b for b in STATE.verified_bins if b["id"] == bin_id), None)
+    if not target or not target.get("ok"):
+        return JSONResponse({"ok": False, "error": f"Binário '{bin_id}' inválido ou não auditado."}, status_code=400)
+    if expected_sha and expected_sha != target["sha256"].lower():
+        return JSONResponse({"ok": False, "error": "SHA-256 informado não coincide com o binário."}, status_code=400)
+
+    await _refresh_live_vbatt()
+    gate, reasons = STATE.compute_gate()
+    if gate != "GREEN":
+        return JSONResponse(
+            {"ok": False, "error": f"Gate está em {gate} (precisa GREEN real, nunca SIM_GREEN): {'; '.join(reasons)}"},
+            status_code=400,
+        )
+
+    bkp_ok, bkp_msg = STATE.has_verified_backup(target_path=target.get("path"))
+    if not bkp_ok:
+        return JSONResponse({"ok": False, "error": bkp_msg}, status_code=400)
+
+    ecu_ok, ecu_msg = STATE.verify_live_ecu_matches_binary(target)
+    if not ecu_ok:
+        return JSONResponse({"ok": False, "error": ecu_msg}, status_code=400)
+
+    ecu_sw = str(STATE.ecu_info.get("sw_version") or STATE.ecu_info.get("raw_id") or "")
+    ecu_cal = str(STATE.ecu_info.get("calibration") or "")
+    ch = STATE.create_write_approval_challenge(
+        bin_id=target["id"],
+        sha256=target["sha256"],
+        filename=target["filename"],
+        ecu_sw=ecu_sw,
+        ecu_cal=ecu_cal,
+        edge_ws_id=id(STATE.client_ws) if STATE.client_ws is not None else 0,
+    )
+
+    # NB-02: Only push operator_code over /ws/tunnel to a non-loopback physical Edge device
+    # (prevents a local AI process on 127.0.0.1 from opening /ws/tunnel and reading the code itself!)
+    edge_notified = False
+    allow_edge_code = (not _edge_peer_is_loopback()) or ROTP_ALLOW_LOOPBACK_EDGE_APPROVAL
+    if STATE.client_ws is not None and allow_edge_code:
+        try:
+            await STATE.client_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "write_approval_request",
+                        "challenge_id": ch["challenge_id"],
+                        "operator_code": ch["operator_code"],
+                        "bin_id": target["id"],
+                        "bin_filename": target["filename"],
+                        "expected_sha256": target["sha256"],
+                        "sha256_short": target["sha256_short"],
+                        "ecu_sw": ecu_sw,
+                        "ecu_cal": ecu_cal,
+                        "auto_write_on_edge_approve": trigger_write,
+                        "expires_in_s": int(WRITE_APPROVAL_TTL_S),
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            edge_notified = True
+        except Exception:
+            pass
+
+    print(
+        f"\n[ROTP-OPERATOR-APPROVAL] Challenge={ch['challenge_id']} | File={target['filename']} "
+        f"| SHA={target['sha256_short']} | CODE={ch['operator_code']} (valid {int(WRITE_APPROVAL_TTL_S)}s)\n",
+        flush=True,
+    )
+    STATE.log(f"Aprovação out-of-band solicitada ({ch['challenge_id']}) para {target['filename']}.", "WARN")
+    return JSONResponse(
+        {
+            "ok": True,
+            "status": "pending_out_of_band_approval",
+            "challenge_id": ch["challenge_id"],
+            "expires_in_s": int(WRITE_APPROVAL_TTL_S),
+            "edge_notified": edge_notified,
+            "message": "Aprove fisicamente no dispositivo móvel ou envie o código de 6 dígitos do console em POST /api/approve-write.",
+        },
+        status_code=202,
+    )
+
+
+@app.post("/api/approve-write")
+async def api_approve_write(request: Request) -> JSONResponse:
+    """Step 2 of Out-of-Band Human Write Approval: exchanges 6-digit operator code for a single-use approval_token."""
+    auth_err = _check_http_auth(request)
+    if auth_err:
+        return auth_err
+    body = await request.json()
+    challenge_id = str(body.get("challenge_id", "")).strip()
+    operator_code = str(body.get("operator_code", "")).strip()
+    ok, msg, tok = STATE.approve_write_by_code(challenge_id, operator_code)
+    if not ok:
+        return JSONResponse({"ok": False, "error": msg}, status_code=403)
+    return JSONResponse({"ok": True, "message": msg, "approval_token": tok})
+
+
 @app.post("/api/arm-write")
 async def api_arm_write(request: Request) -> JSONResponse:
     auth_err = _check_http_auth(request)
@@ -802,26 +1306,43 @@ async def api_arm_write(request: Request) -> JSONResponse:
         return auth_err
     body = await request.json()
     reason = str(body.get("reason", "Manual arm"))
-    sha256 = str(body.get("sha256", ""))
-    human_confirmed = bool(body.get("human_confirmed", False))
+    bin_id = str(body.get("bin_id", "")).strip()
+    sha256 = str(body.get("sha256", "")).strip()
+    approval_token = str(body.get("approval_token", "")).strip()
+
+    # F-16 / NB-05: fail-closed live VBATT before gate check
+    await _refresh_live_vbatt()
     gate, reasons = STATE.compute_gate()
 
-    if not human_confirmed:
-        return JSONResponse({"ok": False, "error": "Confirmação humana obrigatória para armar escrita."}, status_code=400)
-    if gate not in ("GREEN", "SIM_GREEN"):
+    # F-01: NEVER arm global write_armed under SIM_GREEN or degraded gates
+    if gate != "GREEN":
         return JSONResponse(
-            {"ok": False, "error": f"Gate está em {gate} (precisa GREEN): {'; '.join(reasons)}"},
+            {"ok": False, "error": f"Gate está em {gate} (precisa GREEN real — SIM_GREEN não pode armar escrita): {'; '.join(reasons)}"},
             status_code=400,
         )
+
+    # F-02 / NB-04: require verified original backup & fresh live physical ECU identification
+    target = next((b for b in STATE.verified_bins if b["id"] == bin_id), None) if bin_id else {"profile": os.environ.get("ROTP_ECU_PROFILE", "tc1767_me1792")}
+    bkp_ok, bkp_msg = STATE.has_verified_backup(target_path=(target or {}).get("path"))
+    if not bkp_ok:
+        return JSONResponse({"ok": False, "error": bkp_msg}, status_code=400)
+    ecu_ok, ecu_msg = STATE.verify_live_ecu_matches_binary(target or {"profile": "tc1767_me1792"})
+    if not ecu_ok:
+        return JSONResponse({"ok": False, "error": ecu_msg}, status_code=400)
+
+    # F-03: require single-use out-of-band human approval token (human_confirmed=True alone is NOT accepted)
+    appr_ok, appr_msg = STATE.consume_write_approval(approval_token, bin_id, sha256)
+    if not appr_ok:
+        return JSONResponse({"ok": False, "error": appr_msg}, status_code=403)
 
     STATE.write_armed = True
     STATE.write_armed_at = time.time()
     STATE.write_armed_reason = reason
     STATE.write_armed_sha256 = sha256
-    STATE.log(f"ESCRITA ARMADA (write_armed=True): {reason} [SHA={sha256[:16]}]", "WARN")
+    STATE.log(f"ESCRITA ARMADA (write_armed=True, TTL={int(WRITE_ARM_TTL_S)}s): {reason} [SHA={sha256[:16]}]", "WARN")
     STATE.write_health_cert()
     await broadcast_status()
-    return JSONResponse({"ok": True, "write_armed": True, "gate_status": gate})
+    return JSONResponse({"ok": True, "write_armed": True, "gate_status": gate, "ttl_s": int(WRITE_ARM_TTL_S)})
 
 
 @app.post("/api/disarm-write")
@@ -845,9 +1366,11 @@ async def api_test_vbatt(request: Request) -> JSONResponse:
         return auth_err
     if STATE.client_ws is not None:
         rep = await dispatch_rpc_to_edge({"op": "ioctl", "channel_id": 6, "ioctl_id": 0x03}, timeout_s=4.0)
-        mv = rep.get("vbatt_mv", STATE.client_telemetry.get("vbatt_mv", 0))
-        if mv:
-            STATE.client_telemetry["vbatt_mv"] = int(mv)
+        if isinstance(rep, dict) and rep.get("status") == STATUS_NOERROR and "vbatt_mv" in rep and rep["vbatt_mv"] is not None:
+            mv = max(0, int(rep["vbatt_mv"]))
+        else:
+            mv = 0
+        STATE.client_telemetry["vbatt_mv"] = mv
         return JSONResponse({"status": rep.get("status", 0), "vbatt_mv": mv, "backend": STATE.client_kind})
     return JSONResponse({"status": ERR_DEVICE_NOT_CONNECTED, "vbatt_mv": 0, "backend": "Desconectado"})
 
@@ -893,11 +1416,17 @@ async def _exec_test_ecu_id() -> JSONResponse:
             ascii_parts.append(txt)
 
     if ascii_parts:
-        summary = f"ECU respondeu via ROTP: {' | '.join(ascii_parts)}"
-        STATE.ecu_info = {"raw_id": " | ".join(ascii_parts), "ecu": pcm.EXPECTED_ECU_MODEL}
+        raw_joined = " | ".join(ascii_parts)
+        summary = f"ECU respondeu via ROTP: {raw_joined}"
+        STATE.ecu_info = {
+            "raw_id": raw_joined,
+            "ecu": pcm.EXPECTED_ECU_MODEL,
+            "identified_at": time.time(),
+            "simulated": bool(STATE.client_telemetry.get("simulated")),
+        }
         STATE.log(summary)
         await broadcast_status()
-        return JSONResponse({"ok": True, "summary": summary, "ecu_id": " | ".join(ascii_parts)})
+        return JSONResponse({"ok": True, "summary": summary, "ecu_id": raw_joined})
     return JSONResponse({"ok": False, "summary": "Sem resposta da ECU 0x7E8 (verifique ignição ON)."})
 
 
@@ -1018,8 +1547,14 @@ async def api_control_command(request: Request) -> JSONResponse:
                         res = await asyncio.to_thread(ctrl.run_identify, "ROTP")
                         STATE.job_progress = 100
                         STATE.job_phase = "Identificação OK" if res.get("ok") else "Erro na Identificação"
-                        ecu = res.get("ecu_info", {})
-                        STATE.ecu_info.update(ecu)
+                        ecu = dict(res.get("ecu_info") or {})
+                        if res.get("ok"):
+                            ecu["identified_at"] = time.time()
+                            ecu["simulated"] = False
+                            # NB-04: Replace ecu_info wholesale (never merge stale simulator raw_id!)
+                            STATE.ecu_info = ecu
+                        else:
+                            STATE.ecu_info = {}
                         STATE.job_message = (
                             f"ECU: {ecu.get('ecu', '?')} | SW: {ecu.get('sw_version', '?')} | Cal: {ecu.get('calibration', '?')}"
                             if res.get("ok")
@@ -1067,7 +1602,12 @@ async def api_control_command(request: Request) -> JSONResponse:
                     else:
                         ctrl = pcm.PcmFlashController(progress_cb=_sync_progress_cb)
                         fn = ctrl.run_read_dtc if action == "read_dtc" else ctrl.run_clear_dtc
-                        res = await asyncio.to_thread(fn, "ROTP")
+                        if action == "clear_dtc":
+                            STATE.dtc_clear_allowed = True
+                        try:
+                            res = await asyncio.to_thread(fn, "ROTP")
+                        finally:
+                            STATE.dtc_clear_allowed = False
                         STATE.job_progress = 100
                         STATE.job_phase = "DTC Concluído" if res.get("ok") else "Erro DTC"
                         STATE.job_message = res.get("ecu_info", {}).get("last_line") or str(res.get("error", "OK"))
@@ -1092,18 +1632,15 @@ async def api_control_command(request: Request) -> JSONResponse:
                 elif action == "write_map":
                     bin_id = str(body.get("bin_id", ""))
                     expected_sha = str(body.get("expected_sha256", ""))
-                    human_confirmed = bool(body.get("human_confirmed", False))
+                    approval_token = str(body.get("approval_token", "")).strip()
 
                     STATE.refresh_host_inventory()
                     target = next((b for b in STATE.verified_bins if b["id"] == bin_id), None)
                     if not target or not target.get("ok"):
-                        raise RuntimeError(f"Binário '{bin_id}' inválido ou ausente na auditoria 2.0 MB / 62 cks.")
-                    if not human_confirmed:
-                        raise RuntimeError("BLOQUEADO: Confirmação humana explícita obrigatória.")
+                        raise RuntimeError(f"Binário '{bin_id}' inválido ou ausente na auditoria forense.")
 
-                    gate, reasons = STATE.compute_gate()
                     if STATE.client_telemetry.get("simulated"):
-                        STATE.flash_active = True
+                        # NB-07: Simulated write_map NEVER sets global flash_active=True
                         STATE.alert_level = "warn"
                         STATE.alert_text = f"SIMULAÇÃO DE ESCRITA ({target['filename']}) — ECU Virtual"
                         await broadcast_status()
@@ -1116,8 +1653,25 @@ async def api_control_command(request: Request) -> JSONResponse:
                         STATE.alert_text = STATE.job_message
                         STATE.last_job_result = wf_data
                     else:
+                        # F-16 / NB-05: fail-closed live VBATT immediately before write gate evaluation
+                        await _refresh_live_vbatt()
+                        gate, reasons = STATE.compute_gate()
                         if gate != "GREEN":
                             raise RuntimeError(f"BLOQUEADO: Gate está em {gate} ({'; '.join(reasons)}). Precisa GREEN.")
+
+                        # F-02 / NB-04: require distinct verified backup + fresh live physical ECU SW/Cal match
+                        bkp_ok, bkp_msg = STATE.has_verified_backup(target_path=target.get("path"))
+                        if not bkp_ok:
+                            raise RuntimeError(f"BLOQUEADO (F-02): {bkp_msg}")
+                        ecu_ok, ecu_msg = STATE.verify_live_ecu_matches_binary(target)
+                        if not ecu_ok:
+                            raise RuntimeError(f"BLOQUEADO (F-02): {ecu_msg}")
+
+                        # F-03: require single-use out-of-band human approval token (human_confirmed=True alone is insufficient)
+                        appr_ok, appr_msg = STATE.consume_write_approval(approval_token, target["id"], target["sha256"])
+                        if not appr_ok:
+                            raise RuntimeError(appr_msg)
+
                         STATE.write_armed = True
                         STATE.write_armed_at = time.time()
                         STATE.write_armed_reason = f"Cockpit Write: {target['filename']}"
@@ -1125,7 +1679,7 @@ async def api_control_command(request: Request) -> JSONResponse:
                         STATE.flash_active = True
                         STATE.alert_level = "danger"
                         STATE.alert_text = "[WARN] GRAVAÇÃO ATIVA NA ECU — NÃO DESLIGUE A IGNIÇÃO NEM DESCONECTE O CABO!"
-                        STATE.log(f"INICIANDO WRITE REAL: {target['filename']} [SHA={target['sha256_short']}]", "WARN")
+                        STATE.log(f"INICIANDO WRITE REAL: {target['filename']} [SHA={target['sha256_short']}] | {appr_msg}", "WARN")
                         await broadcast_status()
 
                         ctrl = pcm.PcmFlashController(progress_cb=_sync_progress_cb)
@@ -1197,7 +1751,8 @@ async def _exec_run_full_workflow(from_sim_write: bool = False) -> JSONResponse:
         return JSONResponse({"ok": False, "error": msg, "summary": msg}, status_code=409)
     STATE.client_telemetry["simulated"] = True
 
-    prev_armed = STATE.write_armed
+    # NB-07: Never restore stale prev_armed — always return strictly to READ_ONLY in finally!
+    STATE._sim_workflow_active = True
     STATE.write_armed = True
     try:
         vb = await dispatch_rpc_to_edge({"op": "ioctl", "channel_id": 6, "ioctl_id": 0x03}, timeout_s=4.0)
@@ -1339,7 +1894,9 @@ async def _exec_run_full_workflow(from_sim_write: bool = False) -> JSONResponse:
             if len(raw) > 6:
                 new_cal += "".join(chr(b) if 32 <= b <= 126 else "." for b in raw[6:])
     finally:
-        STATE.write_armed = prev_armed
+        STATE._sim_workflow_active = False
+        STATE.write_armed = False
+        STATE.write_armed_at = 0.0
 
     elapsed = (time.perf_counter() - t0) * 1000.0
     all_ok = all(s["ok"] for s in steps) and len(new_cal) > 0
@@ -1353,7 +1910,14 @@ async def api_run_full_workflow(request: Request) -> JSONResponse:
     auth_err = _check_http_auth(request)
     if auth_err:
         return auth_err
-    return await _exec_run_full_workflow()
+    # NB-07: Serialize virtual workflow under job_lock so it cannot run concurrently with physical jobs
+    if STATE.job_lock.locked():
+        return JSONResponse(
+            {"ok": False, "error": f"Já existe operação em andamento: {STATE.active_job}"},
+            status_code=409,
+        )
+    async with STATE.job_lock:
+        return await _exec_run_full_workflow()
 
 
 @app.post("/")
@@ -1363,14 +1927,22 @@ async def handle_j2534_http_rpc(request: Request) -> JSONResponse:
     SAE J2534-1 HTTP Loopback RPC Endpoint (consumed ONLY by local ROTPPhoneJ2534.dll on 127.0.0.1).
     Enforces:
       - Loopback source IP ONLY (HTTP 403 otherwise)
+      - Rejects reverse-proxy forwarding headers (X-Forwarded-For / Forwarded / X-Real-IP -> HTTP 403) (NB-02)
       - Anti-CSRF: rejects browser Origin / Sec-Fetch-* headers and non-JSON Content-Type (B-04)
-      - Optional ROTP_AUTH_TOKEN when configured
+      - Mandatory ROTP_AUTH_TOKEN when enabled
     """
     client_host = request.client.host if request.client else ""
     if not _is_loopback(client_host):
         STATE.log(f"BLOQUEIO SEGURANÇA: tentativa remota em /j2534 de {client_host}", "WARN")
         return JSONResponse(
             {"status": ERR_FAILED, "error": "Endpoint /j2534 aceita exclusivamente conexões loopback (127.0.0.1)."},
+            status_code=403,
+        )
+
+    if _has_reverse_proxy_headers(request.headers):
+        STATE.log("BLOQUEIO SEGURANÇA: requisição via proxy reverso (X-Forwarded-For/Forwarded) bloqueada em /j2534.", "WARN")
+        return JSONResponse(
+            {"status": ERR_FAILED, "error": "Proxy guard: /j2534 rejects reverse-proxied requests."},
             status_code=403,
         )
 
@@ -1431,20 +2003,28 @@ async def websocket_tunnel_endpoint(ws: WebSocket) -> None:
         await ws.close(code=1008, reason="Unauthorized")
         return
 
-    incoming_host = ws.client.host if ws.client else "unknown"
-    existing_host = STATE.client_addr.split(":", 1)[0] if ":" in STATE.client_addr else STATE.client_addr
+    incoming_host = _effective_peer_host(ws.headers, ws.client.host if ws.client else "unknown")
+    existing_host = STATE.client_addr.rsplit(":", 1)[0] if (":" in STATE.client_addr and not STATE.client_addr.startswith("proxy:")) else STATE.client_addr
 
-    # Session Hijack Guard (B-06): NEVER let another client steal STATE.client_ws while active/flashing!
+    # Session Hijack Guard (B-06 / NB-02 / NB-09):
+    # NEVER allow eviction during active flash, armed write, active job, or active programming session!
+    active_sensitive_op = (
+        STATE.flash_active
+        or STATE.write_armed
+        or (STATE.active_job is not None)
+        or (int(STATE.client_telemetry.get("uds_session_mode") or 1) != 1)
+    )
     if STATE.client_ws is not None:
-        if STATE.flash_active:
-            STATE.log(f"BLOQUEIO WS: tentativa de conexão de {incoming_host} rejeitada durante gravação ativa!", "WARN")
-            await ws.close(code=1013, reason="Active ECU flash in progress")
+        if active_sensitive_op:
+            STATE.log(f"BLOQUEIO WS: tentativa de conexão de {incoming_host} rejeitada durante operação ativa!", "WARN")
+            await ws.close(code=1013, reason="Active ECU operation in progress")
             return
         if incoming_host != existing_host:
             STATE.log(f"BLOQUEIO WS: cliente {incoming_host} rejeitado pois {STATE.client_addr} já está conectado.", "WARN")
             await ws.close(code=1013, reason="Another edge client is already connected")
             return
-        # Same host reconnecting (e.g. stale socket after drop): close old socket cleanly first
+        # Same host reconnecting (e.g. stale socket after drop): invalidate any pending approval & close old socket
+        STATE.pending_write_approval = None
         try:
             await STATE.client_ws.close(code=1000, reason="Replaced by reconnect from same host")
         except Exception:
@@ -1453,9 +2033,20 @@ async def websocket_tunnel_endpoint(ws: WebSocket) -> None:
     await ws.accept()
     session = _sanitize_id(ws.query_params.get("session", DEFAULT_SESSION_CODE), DEFAULT_SESSION_CODE)
     kind = _sanitize_id(ws.query_params.get("kind", "android_edge"), "android_edge")
+    # NB-02 / NB-04: Clear stale identity/preflight if a different client kind or non-reconnect peer attaches
+    if kind != STATE.client_kind or incoming_host != existing_host:
+        STATE.ecu_info = {}
+        STATE.preflight["samples"] = 0
+        STATE.pending_write_approval = None
     STATE.session_code = session
     STATE.client_kind = kind
-    STATE.client_addr = f"{ws.client.host}:{ws.client.port}" if ws.client else "unknown"
+    if incoming_host.startswith("proxy:"):
+        STATE.client_addr = incoming_host
+    elif ws.client:
+        host_fmt = f"[{incoming_host}]" if ":" in incoming_host else incoming_host
+        STATE.client_addr = f"{host_fmt}:{ws.client.port}"
+    else:
+        STATE.client_addr = incoming_host
     if STATE.ever_connected:
         STATE.reconnect_count += 1
     STATE.ever_connected = True
@@ -1492,9 +2083,34 @@ async def websocket_tunnel_endpoint(ws: WebSocket) -> None:
                 if pfut and not pfut.done():
                     pfut.set_result(True)
             elif mtype == "client_telemetry":
-                STATE.client_telemetry.update(_sanitize_telemetry(msg))
+                prev_sim = bool(STATE.client_telemetry.get("simulated"))
+                prev_usb = bool(STATE.client_telemetry.get("usb_open"))
+                sanitized = _sanitize_telemetry(msg)
+                STATE.client_telemetry.update(sanitized)
+                new_sim = bool(STATE.client_telemetry.get("simulated"))
+                new_usb = bool(STATE.client_telemetry.get("usb_open"))
+                if new_sim != prev_sim and not STATE.flash_active:
+                    STATE.disarm_write(f"Transição simulated={prev_sim} -> {new_sim} detectada.")
+                    STATE.ecu_info = {}
+                    STATE.pending_write_approval = None
+                if prev_usb and not new_usb:
+                    # NB-04: Physical USB detached -> invalidate cached ECU ID & pending write approvals
+                    STATE.ecu_info = {}
+                    STATE.pending_write_approval = None
+                STATE.enforce_arm_invariants()
                 STATE.write_health_cert()
                 await broadcast_status()
+            elif mtype == "write_approval_decision":
+                # NB-02: Only accept physical edge approval from non-loopback Edge WS (unless explicit test opt-in)
+                if _edge_peer_is_loopback() and not ROTP_ALLOW_LOOPBACK_EDGE_APPROVAL:
+                    STATE.log("BLOQUEIO SEGURANÇA: write_approval_decision via WS loopback (127.0.0.1) rejeitado.", "WARN")
+                    continue
+                cid = str(msg.get("challenge_id", "")).strip()
+                approved = bool(msg.get("approved", False))
+                decision = STATE.approve_write_by_edge(cid, approved, ws_id=id(ws))
+                if decision is not None:
+                    await ws.send_text(json.dumps({"type": "write_approval_ack", "challenge_id": cid, **decision}))
+                    await broadcast_status()
             elif mtype == "j2534_rpc_reply":
                 rpc_id = msg.get("rpc_id", "")
                 fut = STATE.pending_rpcs.get(rpc_id)
@@ -1508,6 +2124,10 @@ async def websocket_tunnel_endpoint(ws: WebSocket) -> None:
         if STATE.client_ws is ws:
             STATE.client_ws = None
             STATE.ws_connected_event.clear()
+            STATE.pending_write_approval = None
+            if not STATE.flash_active:
+                STATE.disarm_write("WebSocket do dispositivo móvel desconectado.")
+                STATE.ecu_info = {}
             for rpc_id, fut in list(STATE.pending_rpcs.items()):
                 if not fut.done():
                     fut.set_result({"_ws_dropped": True})
@@ -1520,13 +2140,22 @@ async def websocket_tunnel_endpoint(ws: WebSocket) -> None:
 
 if __name__ == "__main__":
     lan_ip = _detect_local_lan_ip()
-    auth_mode = "ATIVO (ROTP_AUTH_TOKEN definido)" if ROTP_AUTH_TOKEN else "DESATIVADO (use apenas em Wi-Fi privado ou defina ROTP_AUTH_TOKEN)"
+    ipc_tok_path = _sync_local_ipc_token_file(ROTP_AUTH_TOKEN)
+    if ROTP_AUTH_TOKEN:
+        if ROTP_AUTH_TOKEN_AUTO_GENERATED:
+            auth_mode = f"ATIVO (auto-gerado no boot: {ROTP_AUTH_TOKEN})"
+        else:
+            auth_mode = "ATIVO (ROTP_AUTH_TOKEN definido no ambiente)"
+    else:
+        auth_mode = "DESATIVADO (ROTP_ALLOW_INSECURE_NO_AUTH=1 — use apenas em ambiente isolado)"
     print("=========================================================================", flush=True)
     print(f"  ROTP v1.1 — RESILIENT TUNNEL HUB & ECU FLASH COCKPIT (PORTA {ROTP_PORT})", flush=True)
-    print(f"  • WebSocket Borda Móvel   : ws://{lan_ip}:{ROTP_PORT}/ws/tunnel", flush=True)
-    print(f"  • API Controle Cockpit    : http://{lan_ip}:{ROTP_PORT}/api/status", flush=True)
-    print(f"  • J2534 IPC (Loopback)    : http://127.0.0.1:{ROTP_PORT}/ (apenas local)", flush=True)
-    print(f"  • Interlock Inicial       : READ_ONLY (write_armed=False)", flush=True)
-    print(f"  • Autenticação LAN        : {auth_mode}", flush=True)
+    print(f"  * WebSocket Borda Movel   : ws://{lan_ip}:{ROTP_PORT}/ws/tunnel", flush=True)
+    print(f"  * API Controle Cockpit    : http://{lan_ip}:{ROTP_PORT}/api/status", flush=True)
+    print(f"  * J2534 IPC (Loopback)    : http://127.0.0.1:{ROTP_PORT}/ (apenas local)", flush=True)
+    print(f"  * Interlock Inicial       : READ_ONLY (write_armed=False, TTL={int(WRITE_ARM_TTL_S)}s)", flush=True)
+    print(f"  * Autenticacao LAN        : {auth_mode}", flush=True)
+    if ipc_tok_path:
+        print(f"  * IPC Token DLL Local     : {ipc_tok_path}", flush=True)
     print("=========================================================================", flush=True)
     uvicorn.run(app, host=ROTP_HOST, port=ROTP_PORT, log_level="warning")

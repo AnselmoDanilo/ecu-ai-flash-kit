@@ -1,8 +1,15 @@
 ﻿$ErrorActionPreference = "Continue"
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $headers = @{}
-if ($env:ROTP_AUTH_TOKEN) {
-    $headers["X-ROTP-Token"] = $env:ROTP_AUTH_TOKEN
+$authToken = $env:ROTP_AUTH_TOKEN
+if (-not $authToken) {
+    $tokFile = Join-Path $env:LOCALAPPDATA "ROTP_J2534\session_token"
+    if (Test-Path $tokFile) {
+        $authToken = (Get-Content $tokFile -Raw).Trim()
+    }
+}
+if ($authToken) {
+    $headers["X-ROTP-Token"] = $authToken
 }
 
 Write-Host "=========================================================================" -ForegroundColor Cyan

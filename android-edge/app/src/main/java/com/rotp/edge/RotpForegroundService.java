@@ -37,6 +37,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Persistent Foreground Service keeping the Tactrix USB-OTG <-> PC ROTP Hub tunnel
@@ -53,6 +54,7 @@ public final class RotpForegroundService extends Service {
     public static final String ACTION_STOP_ROAD_TEST = "com.rotp.edge.STOP_ROAD_TEST";
     private static final String CHANNEL_ID = "rotp_tunnel_channel";
     private static final int NOTIF_ID = 1792;
+    private static final int APPROVAL_NOTIF_ID = 1793;
 
     public interface UiObserver {
         void onStateUpdated();
@@ -75,6 +77,7 @@ public final class RotpForegroundService extends Service {
     private volatile SimpleWebSocketClient wsClient;
     private volatile boolean running = false;
     private volatile boolean wsConnected = false;
+    private volatile boolean useTls = false;
     private volatile String serverHost = "192.168.1.100";
     private volatile int serverPort = 9254;
     private volatile String authToken = "";
@@ -82,7 +85,11 @@ public final class RotpForegroundService extends Service {
     private volatile long lastRttMs = -1;
     private volatile String currentHubBootId = "";
     private volatile JSONObject lastServerStatus = null;
+    private volatile JSONObject pendingWriteApproval = null;
     private volatile UiObserver observer;
+
+    // F-06: Monotonic tunnel generation counter prevents reconnect storms from stale supervisor threads
+    private final AtomicInteger tunnelGen = new AtomicInteger(0);
 
     private final ArrayDeque<String> localLogs = new ArrayDeque<>();
     private final LinkedHashMap<Integer, JSONObject> seqReplyCache = new LinkedHashMap<Integer, JSONObject>(80, 0.75f, true) {
@@ -95,29 +102,56 @@ public final class RotpForegroundService extends Service {
     private Thread wsSupervisorThread;
     private Thread statusPollThread;
 
-    private final BroadcastReceiver usbReceiver = new BroadcastReceiver() {
+    // F-13: Private non-exported receiver for custom USB_PERMISSION broadcasts
+    private final BroadcastReceiver usbPermReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (!ACTION_USB_PERMISSION.equals(intent.getAction())) return;
+            UsbDevice dev = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+            boolean granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
+            if (granted && dev != null
+                    && dev.getVendorId() == TactrixUsbDriver.TACTRIX_VID
+                    && dev.getProductId() == TactrixUsbDriver.TACTRIX_PID) {
+                addLog("Permissão USB-OTG concedida! Abrindo Tactrix OpenPort 2.0...");
+                cmdPool.execute(() -> {
+                    boolean ok = driver.openPhysicalUsb(usbManager, dev);
+                    if (ok) pushTelemetryNow();
+                    notifyUi();
+                });
+            } else {
+                addLog("Permissão USB-OTG negada ou dispositivo não é Tactrix OpenPort 2.0.");
+                notifyUi();
+            }
+        }
+    };
+
+    // F-13: System USB attach/detach receiver checks EXTRA_DEVICE VID/PID before closing Tactrix
+    private final BroadcastReceiver usbSystemReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
             String act = intent.getAction();
-            if (ACTION_USB_PERMISSION.equals(act)) {
-                UsbDevice dev = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
-                boolean granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
-                if (granted && dev != null) {
-                    addLog("Permissão USB-OTG concedida! Abrindo Tactrix OpenPort 2.0...");
-                    cmdPool.execute(() -> {
-                        boolean ok = driver.openPhysicalUsb(usbManager, dev);
-                        if (ok) pushTelemetryNow();
-                        notifyUi();
-                    });
-                } else {
-                    addLog("Permissão USB-OTG negada pelo usuário.");
-                    notifyUi();
+            UsbDevice dev = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+            if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(act)) {
+                // NB-07: Never auto-open physical USB while virtual simulator or active flash is running
+                JSONObject st = lastServerStatus;
+                boolean flashOn = st != null && st.optBoolean("flash_active", false);
+                if (driver.isSimulated() || flashOn) {
+                    addLog("USB plugado durante simulação/gravação ativa — abertura automática ignorada por segurança.");
+                    return;
                 }
-            } else if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(act)) {
-                addLog("Cabo USB-OTG plugado! Buscando Tactrix OpenPort 2.0...");
-                scanAndConnectUsb();
+                if (dev == null || (dev.getVendorId() == TactrixUsbDriver.TACTRIX_VID
+                        && dev.getProductId() == TactrixUsbDriver.TACTRIX_PID)) {
+                    addLog("Tactrix OpenPort 2.0 plugado! Iniciando conexão USB-OTG...");
+                    scanAndConnectUsb();
+                }
             } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(act)) {
-                addLog("[WARN] Cabo USB-OTG desconectado!");
+                // Only tear down physical USB if the detached device IS the Tactrix OpenPort 2.0!
+                if (dev != null && (dev.getVendorId() != TactrixUsbDriver.TACTRIX_VID
+                        || dev.getProductId() != TactrixUsbDriver.TACTRIX_PID)) {
+                    addLog("Outro periférico USB desconectado (ignorado — Tactrix preservado).");
+                    return;
+                }
+                addLog("[WARN] Tactrix OpenPort 2.0 desconectado!");
                 if (!driver.isSimulated()) {
                     driver.closePhysicalUsbOnly();
                     pushTelemetryNow();
@@ -153,14 +187,17 @@ public final class RotpForegroundService extends Service {
         createNotificationChannel();
         acquirePowerAndWifiLocks();
 
-        IntentFilter filter = new IntentFilter();
-        filter.addAction(ACTION_USB_PERMISSION);
-        filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
-        filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
+        // F-13: Register custom USB_PERMISSION strictly NOT_EXPORTED; system USB events separately
+        IntentFilter permFilter = new IntentFilter(ACTION_USB_PERMISSION);
+        IntentFilter sysFilter = new IntentFilter();
+        sysFilter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
+        sysFilter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(usbReceiver, filter, Context.RECEIVER_EXPORTED);
+            registerReceiver(usbPermReceiver, permFilter, Context.RECEIVER_NOT_EXPORTED);
+            registerReceiver(usbSystemReceiver, sysFilter, Context.RECEIVER_EXPORTED);
         } else {
-            registerReceiver(usbReceiver, filter);
+            registerReceiver(usbPermReceiver, permFilter);
+            registerReceiver(usbSystemReceiver, sysFilter);
         }
         addLog("Serviço ROTP Edge inicializado (WakeLock + WifiLock Low-Latency).");
     }
@@ -199,7 +236,8 @@ public final class RotpForegroundService extends Service {
     public void onDestroy() {
         stopRoadTest();
         stopTunnel();
-        try { unregisterReceiver(usbReceiver); } catch (Exception ignored) {}
+        try { unregisterReceiver(usbPermReceiver); } catch (Exception ignored) {}
+        try { unregisterReceiver(usbSystemReceiver); } catch (Exception ignored) {}
         driver.shutdown();
         releasePowerAndWifiLocks();
         rpcPool.shutdownNow();
@@ -293,7 +331,22 @@ public final class RotpForegroundService extends Service {
     }
 
     public synchronized void startTunnel(String hostPort, String token) {
-        String clean = hostPort.trim().replace("http://", "").replace("ws://", "");
+        // F-10: Parse wss://, https://, ws://, and http:// schemes properly
+        String raw = hostPort != null ? hostPort.trim() : "";
+        String lower = raw.toLowerCase(Locale.US);
+        boolean tls = false;
+        String clean = raw;
+        if (lower.startsWith("wss://")) {
+            tls = true;
+            clean = raw.substring(6);
+        } else if (lower.startsWith("https://")) {
+            tls = true;
+            clean = raw.substring(8);
+        } else if (lower.startsWith("ws://")) {
+            clean = raw.substring(5);
+        } else if (lower.startsWith("http://")) {
+            clean = raw.substring(7);
+        }
         String resolvedToken = token != null ? token.trim() : "";
         int qIdx = clean.indexOf('?');
         if (qIdx >= 0) {
@@ -307,47 +360,58 @@ public final class RotpForegroundService extends Service {
         }
         int slash = clean.indexOf('/');
         if (slash > 0) clean = clean.substring(0, slash);
-        int colon = clean.indexOf(':');
-        if (colon > 0) {
+        int defaultPort = tls ? 443 : 9254;
+        int colon = clean.lastIndexOf(':');
+        if (colon > 0 && !clean.endsWith("]")) {
             serverHost = clean.substring(0, colon).trim();
-            try { serverPort = Integer.parseInt(clean.substring(colon + 1).trim()); } catch (Exception ignored) { serverPort = 9254; }
+            try { serverPort = Integer.parseInt(clean.substring(colon + 1).trim()); } catch (Exception ignored) { serverPort = defaultPort; }
         } else if (!clean.isEmpty()) {
             serverHost = clean;
-            serverPort = 9254;
+            serverPort = defaultPort;
         }
+        this.useTls = tls;
         this.authToken = resolvedToken;
 
         if (running) {
             stopTunnel();
         }
+        final int myGen = tunnelGen.incrementAndGet();
         running = true;
         localReconnects = 0;
-        addLog("Iniciando túnel resiliente para " + serverHost + ":" + serverPort
+        addLog("Iniciando túnel resiliente para " + (useTls ? "wss://" : "ws://") + serverHost + ":" + serverPort
                 + (authToken.isEmpty() ? "..." : " (auth token ativo)..."));
 
-        wsSupervisorThread = new Thread(this::wsSupervisorLoop, "ROTP-WS-Supervisor");
+        wsSupervisorThread = new Thread(() -> wsSupervisorLoop(myGen), "ROTP-WS-Supervisor-" + myGen);
         wsSupervisorThread.start();
 
-        statusPollThread = new Thread(this::statusPollLoop, "ROTP-Status-Poller");
+        statusPollThread = new Thread(() -> statusPollLoop(myGen), "ROTP-Status-Poller-" + myGen);
         statusPollThread.start();
 
         notifyUi();
     }
 
     public synchronized void stopTunnel() {
+        // F-06: Bump generation token and interrupt legacy threads so they exit cleanly without reconnect storms
+        tunnelGen.incrementAndGet();
         running = false;
         wsConnected = false;
         SimpleWebSocketClient c = wsClient;
         wsClient = null;
         if (c != null) c.close("user_stop");
+        Thread wsT = wsSupervisorThread;
+        Thread stT = statusPollThread;
+        wsSupervisorThread = null;
+        statusPollThread = null;
+        if (wsT != null) wsT.interrupt();
+        if (stT != null) stT.interrupt();
         updateNotification("ROTP Cockpit desconectado");
         notifyUi();
     }
 
-    private void wsSupervisorLoop() {
+    private void wsSupervisorLoop(final int myGen) {
         long backoffMs = 200;
         boolean everOpened = false;
-        while (running) {
+        while (running && tunnelGen.get() == myGen) {
             try {
                 final Object closedSignal = new Object();
                 final boolean[] isClosed = new boolean[]{false};
@@ -360,12 +424,14 @@ public final class RotpForegroundService extends Service {
                         serverHost,
                         serverPort,
                         wsPath,
+                        useTls,
                         new SimpleWebSocketClient.Listener() {
                             @Override
                             public void onOpen() {
+                                if (tunnelGen.get() != myGen) return;
                                 wsConnected = true;
                                 driver.setWsLinkAlive(true);
-                                addLog("WebSocket ROTP conectado em " + serverHost + ":" + serverPort + " (TCP_NODELAY)");
+                                addLog("WebSocket ROTP conectado em " + (useTls ? "wss://" : "ws://") + serverHost + ":" + serverPort + " (TCP_NODELAY)");
                                 pushTelemetryNow();
                                 updateNotification("Túnel ROTP conectado (" + serverHost + ")");
                                 notifyUi();
@@ -373,14 +439,17 @@ public final class RotpForegroundService extends Service {
 
                             @Override
                             public void onMessage(String text) {
+                                if (tunnelGen.get() != myGen) return;
                                 handleIncomingWsMessage(text);
                             }
 
                             @Override
                             public void onClose(String reason) {
-                                wsConnected = false;
-                                driver.setWsLinkAlive(false);
-                                addLog("WebSocket fechado: " + reason);
+                                if (tunnelGen.get() == myGen) {
+                                    wsConnected = false;
+                                    driver.setWsLinkAlive(false);
+                                    addLog("WebSocket fechado: " + reason);
+                                }
                                 synchronized (closedSignal) {
                                     isClosed[0] = true;
                                     closedSignal.notifyAll();
@@ -390,6 +459,7 @@ public final class RotpForegroundService extends Service {
                         }
                 );
 
+                if (tunnelGen.get() != myGen) break;
                 wsClient = client;
                 client.connect();
                 if (everOpened) localReconnects++;
@@ -399,7 +469,7 @@ public final class RotpForegroundService extends Service {
                 // Keepalive telemetry loop while socket stays open
                 long lastTel = 0;
                 long lastPing = 0;
-                while (running && client.isConnected()) {
+                while (running && tunnelGen.get() == myGen && client.isConnected()) {
                     long now = System.currentTimeMillis();
                     if (now - lastPing >= 1500) {
                         lastPing = now;
@@ -421,17 +491,24 @@ public final class RotpForegroundService extends Service {
                         pushTelemetryNow();
                     }
                     synchronized (closedSignal) {
-                        if (isClosed[0]) break;
+                        if (isClosed[0] || tunnelGen.get() != myGen) break;
                         closedSignal.wait(300);
                     }
                 }
+                if (tunnelGen.get() != myGen) {
+                    client.close("superseded_gen");
+                    break;
+                }
+            } catch (InterruptedException ie) {
+                break;
             } catch (Exception e) {
+                if (tunnelGen.get() != myGen) break;
                 wsConnected = false;
                 addLog("Reconectando em " + backoffMs + "ms (" + e.getMessage() + ")");
                 notifyUi();
             }
 
-            if (!running) break;
+            if (!running || tunnelGen.get() != myGen) break;
             try { Thread.sleep(backoffMs); } catch (InterruptedException ignored) { break; }
             backoffMs = Math.min(1200, backoffMs + 200);
         }
@@ -463,6 +540,40 @@ public final class RotpForegroundService extends Service {
                     synchronized (seqReplyCache) { seqReplyCache.clear(); }
                     addLog("Nova sessão Hub (" + bootId + "): cache SeqID limpo.");
                 }
+                return;
+            }
+            if ("write_approval_request".equals(type)) {
+                pendingWriteApproval = msg;
+                String code = msg.optString("operator_code", "------");
+                String fname = msg.optString("bin_filename", "");
+                addLog("[APPROVAL] Solicitação de escrita: " + fname + " | CODIGO OPERADOR: " + code);
+                // NB-01: Dedicated notification ID (1793) so statusPollLoop (1792) NEVER overwrites it
+                postApprovalNotification("APROVACAO WRITE: codigo " + code + " (" + fname + ")");
+                notifyUi();
+                return;
+            }
+            if ("write_approval_ack".equals(type)) {
+                // NB-01: When edge physical approval succeeds with approval_token, dispatch write_map automatically!
+                boolean ok = msg.optBoolean("approved", false);
+                String tok = msg.optString("approval_token", "");
+                String binId = msg.optString("bin_id", "");
+                String expSha = msg.optString("expected_sha256", "");
+                pendingWriteApproval = null;
+                cancelApprovalNotification();
+                if (ok && !tok.isEmpty() && !binId.isEmpty()) {
+                    addLog("[APPROVAL] Token out-of-band recebido! Iniciando write_map autorizado...");
+                    try {
+                        JSONObject cmd = new JSONObject();
+                        cmd.put("action", "write_map");
+                        cmd.put("bin_id", binId);
+                        cmd.put("expected_sha256", expSha);
+                        cmd.put("approval_token", tok);
+                        sendServerCommand(cmd, null);
+                    } catch (Exception e) {
+                        addLog("Erro ao despachar write_map aprovado: " + e.getMessage());
+                    }
+                }
+                notifyUi();
                 return;
             }
             if ("j2534_rpc".equals(type)) {
@@ -529,10 +640,85 @@ public final class RotpForegroundService extends Service {
         } catch (Exception ignored) { }
     }
 
-    private void statusPollLoop() {
-        while (running) {
+    public JSONObject getPendingWriteApproval() { return pendingWriteApproval; }
+
+    public void requestWriteApproval(String binId, String expectedSha256, CommandCallback cb) {
+        cmdPool.execute(() -> {
             try {
-                URL url = new URL("http://" + serverHost + ":" + serverPort + "/api/status");
+                String scheme = useTls ? "https://" : "http://";
+                URL url = new URL(scheme + serverHost + ":" + serverPort + "/api/request-write-approval");
+                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                conn.setConnectTimeout(3000);
+                conn.setReadTimeout(8000);
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                if (!authToken.isEmpty()) conn.setRequestProperty("X-ROTP-Token", authToken);
+                JSONObject body = new JSONObject();
+                body.put("bin_id", binId);
+                body.put("expected_sha256", expectedSha256);
+                body.put("auto_write_on_edge_approve", true);
+                byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(bytes);
+                    os.flush();
+                }
+                int code = conn.getResponseCode();
+                String respStr = readStream(conn);
+                conn.disconnect();
+                JSONObject obj = new JSONObject(respStr);
+                boolean ok = code >= 200 && code < 300 && obj.optBoolean("ok", false);
+                String msg = obj.optString("message", obj.optString("error", respStr));
+                addLog("Aprovação OOB -> " + msg);
+                if (cb != null) cb.onResult(ok, msg);
+                notifyUi();
+            } catch (Exception e) {
+                String msg = "Falha solicitando aprovação de escrita: " + e.getMessage();
+                addLog(msg);
+                if (cb != null) cb.onResult(false, msg);
+                notifyUi();
+            }
+        });
+    }
+
+    public void sendWriteApprovalDecision(String challengeId, boolean approved) {
+        SimpleWebSocketClient c = wsClient;
+        if (c == null || !c.isConnected()) return;
+        cmdPool.execute(() -> {
+            try {
+                JSONObject env = new JSONObject();
+                env.put("type", "write_approval_decision");
+                env.put("challenge_id", challengeId);
+                env.put("approved", approved);
+                c.sendText(env.toString());
+                pendingWriteApproval = null;
+                cancelApprovalNotification();
+                notifyUi();
+            } catch (Exception e) {
+                addLog("Erro ao enviar decisão de aprovação: " + e.getMessage());
+            }
+        });
+    }
+
+    private void postApprovalNotification(String text) {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.notify(APPROVAL_NOTIF_ID, buildNotification(text));
+        } catch (Exception ignored) {}
+    }
+
+    private void cancelApprovalNotification() {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.cancel(APPROVAL_NOTIF_ID);
+        } catch (Exception ignored) {}
+    }
+
+    private void statusPollLoop(final int myGen) {
+        while (running && tunnelGen.get() == myGen) {
+            try {
+                String scheme = useTls ? "https://" : "http://";
+                URL url = new URL(scheme + serverHost + ":" + serverPort + "/api/status");
                 HttpURLConnection conn = (HttpURLConnection) url.openConnection();
                 conn.setConnectTimeout(2000);
                 conn.setReadTimeout(2500);
@@ -563,7 +749,8 @@ public final class RotpForegroundService extends Service {
     public void sendServerCommand(JSONObject payload, CommandCallback cb) {
         cmdPool.execute(() -> {
             try {
-                URL url = new URL("http://" + serverHost + ":" + serverPort + "/api/control/command");
+                String scheme = useTls ? "https://" : "http://";
+                URL url = new URL(scheme + serverHost + ":" + serverPort + "/api/control/command");
                 HttpURLConnection conn = (HttpURLConnection) url.openConnection();
                 conn.setConnectTimeout(3000);
                 conn.setReadTimeout(6000);

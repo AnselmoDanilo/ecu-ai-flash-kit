@@ -13,6 +13,10 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import javax.net.ssl.HostnameVerifier;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
 
 /**
  * Minimal, zero-dependency RFC 6455 WebSocket client tuned for ultra-low latency LAN telemetry:
@@ -32,6 +36,7 @@ public final class SimpleWebSocketClient {
     private final String host;
     private final int port;
     private final String path;
+    private final boolean useTls;
     private final Listener listener;
     private final SecureRandom rng = new SecureRandom();
     private final Object writeLock = new Object();
@@ -42,19 +47,42 @@ public final class SimpleWebSocketClient {
     private Thread readThread;
 
     public SimpleWebSocketClient(String host, int port, String path, Listener listener) {
+        this(host, port, path, false, listener);
+    }
+
+    public SimpleWebSocketClient(String host, int port, String path, boolean useTls, Listener listener) {
         this.host = host;
         this.port = port;
         this.path = path;
+        this.useTls = useTls;
         this.listener = listener;
     }
 
     public void connect() throws IOException {
-        Socket s = new Socket();
-        s.setTcpNoDelay(true);
-        s.setKeepAlive(true);
-        s.connect(new InetSocketAddress(host, port), 3500);
-        // Bounded read timeout during HTTP 101 handshake so a stalled peer cannot hang forever
-        s.setSoTimeout(5000);
+        Socket s;
+        if (useTls) {
+            // F-10: Native wss:// TLS transport with certificate & hostname verification
+            SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
+            SSLSocket ssl = (SSLSocket) factory.createSocket();
+            ssl.setTcpNoDelay(true);
+            ssl.setKeepAlive(true);
+            ssl.connect(new InetSocketAddress(host, port), 3500);
+            ssl.setSoTimeout(5000);
+            ssl.startHandshake();
+            HostnameVerifier hv = HttpsURLConnection.getDefaultHostnameVerifier();
+            if (!hv.verify(host, ssl.getSession())) {
+                try { ssl.close(); } catch (Exception ignored) {}
+                throw new IOException("TLS hostname verification failed for " + host);
+            }
+            s = ssl;
+        } else {
+            s = new Socket();
+            s.setTcpNoDelay(true);
+            s.setKeepAlive(true);
+            s.connect(new InetSocketAddress(host, port), 3500);
+            // Bounded read timeout during HTTP 101 handshake so a stalled peer cannot hang forever
+            s.setSoTimeout(5000);
+        }
 
         this.socket = s;
         this.out = s.getOutputStream();

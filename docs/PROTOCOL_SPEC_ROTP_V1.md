@@ -10,7 +10,7 @@
 
 ## 2. Five-layer topology
 
-> **Transport note:** The active production bridge (`ROTPBridgeCore.dll` <-> `server/tunnel_hub.py` <-> Android `RotpForegroundService` / WebSerial) exchanges UTF-8 JSON RPC envelopes over loopback HTTP (`127.0.0.1:9254`, protected against browser CSRF headers, requiring `Content-Type: application/json`, and honoring `ROTP_AUTH_TOKEN` via `X-ROTP-Token`) and RFC 6455 WebSocket (`/ws/tunnel`). Plain `ws://` is intended strictly for isolated private LANs; place a TLS reverse proxy (`wss://`) in front of the hub when operating across untrusted networks. The fixed-header binary `ROTPFrame` codec in `protocol/rotp_codec.py` serves as the reference binary framing specification for compact wire implementations.
+> **Transport & auth note:** The active production bridge (`ROTPBridgeCore.dll` <-> `server/tunnel_hub.py` <-> Android `RotpForegroundService` / WebSerial) exchanges UTF-8 JSON RPC envelopes over loopback HTTP (`127.0.0.1:9254`, protected against browser CSRF and DNS Rebinding, requiring `Content-Type: application/json`, and authenticating with `X-ROTP-Token`) and RFC 6455 WebSocket (`/ws/tunnel`). The Hub auto-generates a mandatory CSPRNG `ROTP_AUTH_TOKEN` on startup unless explicitly overridden via environment variable (`ROTP_AUTH_TOKEN`) or dev opt-out (`ROTP_ALLOW_INSECURE_NO_AUTH=1`). Both the Android app (`SSLSocketFactory` + `HostnameVerifier`) and browser client natively support `wss://` and `https://` behind a TLS reverse proxy on untrusted networks. The fixed-header binary `ROTPFrame` codec in `protocol/rotp_codec.py` serves as the reference binary framing specification for compact wire implementations.
 
 ```text
 [HOST WORKSTATION (WINDOWS)]

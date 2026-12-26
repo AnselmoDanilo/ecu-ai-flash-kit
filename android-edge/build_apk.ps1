@@ -68,7 +68,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "zipalign failed" }
 
     Write-Host "[5/5] Signing local debug APK (apksigner)..."
-    $keystore = Join-Path $buildDir "local_debug.keystore"
+    # F-18: Persist debug keystore outside build_fast/ (and outside repo) so adb install -r keeps signature stability
+    $ksDir = Join-Path $env:LOCALAPPDATA "rotp-edge-build"
+    New-Item -ItemType Directory -Force -Path $ksDir | Out-Null
+    $keystore = if ($env:ROTP_DEBUG_KEYSTORE) { $env:ROTP_DEBUG_KEYSTORE } else { Join-Path $ksDir "local_debug.keystore" }
     if (!(Test-Path $keystore)) {
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"

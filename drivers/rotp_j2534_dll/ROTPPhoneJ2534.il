@@ -7,6 +7,47 @@
 .vtfixup [14] int32 fromunmanaged at VT_01
 .data VT_01 = int32[14]
 
+// F-11: Module initializer registers AppDomain.AssemblyResolve so ANY host J2534 .exe
+// (regardless of its directory) automatically resolves ROTPBridgeCore.dll beside ROTPPhoneJ2534.dll.
+.method private specialname rtspecialname static void .cctor() cil managed {
+    .maxstack 4
+    call class [mscorlib]System.AppDomain [mscorlib]System.AppDomain::get_CurrentDomain()
+    ldnull
+    ldftn class [mscorlib]System.Reflection.Assembly ResolveBridgeCore(object, class [mscorlib]System.ResolveEventArgs)
+    newobj instance void [mscorlib]System.ResolveEventHandler::.ctor(object, native int)
+    callvirt instance void [mscorlib]System.AppDomain::add_AssemblyResolve(class [mscorlib]System.ResolveEventHandler)
+    ret
+}
+
+.method private static class [mscorlib]System.Reflection.Assembly ResolveBridgeCore(object sender, class [mscorlib]System.ResolveEventArgs args) cil managed {
+    .maxstack 4
+    .locals init (string dir, string candidate)
+    ldarg.1
+    callvirt instance string [mscorlib]System.ResolveEventArgs::get_Name()
+    ldstr "ROTPBridgeCore"
+    callvirt instance bool [mscorlib]System.String::StartsWith(string)
+    brfalse.s NOT_MATCH
+    call class [mscorlib]System.Reflection.Assembly [mscorlib]System.Reflection.Assembly::GetExecutingAssembly()
+    callvirt instance string [mscorlib]System.Reflection.Assembly::get_Location()
+    call string [mscorlib]System.IO.Path::GetDirectoryName(string)
+    stloc.0
+    ldloc.0
+    brfalse.s NOT_MATCH
+    ldloc.0
+    ldstr "ROTPBridgeCore.dll"
+    call string [mscorlib]System.IO.Path::Combine(string, string)
+    stloc.1
+    ldloc.1
+    call bool [mscorlib]System.IO.File::Exists(string)
+    brfalse.s NOT_MATCH
+    ldloc.1
+    call class [mscorlib]System.Reflection.Assembly [mscorlib]System.Reflection.Assembly::LoadFrom(string)
+    ret
+NOT_MATCH:
+    ldnull
+    ret
+}
+
 .method public static int32 modopt([mscorlib]System.Runtime.CompilerServices.CallConvStdcall) PassThruOpen(native int, native int) cil managed {
     .vtentry 1 : 1
     .export [1] as PassThruOpen

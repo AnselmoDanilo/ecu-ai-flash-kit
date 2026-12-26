@@ -784,6 +784,7 @@ public final class RoadTestLogger {
         int expSid = (reqBytes[0] + 0x40) & 0xFF;
         long deadline = System.currentTimeMillis() + timeoutMs;
         int mfTotal = 0;
+        int expectedSn = 1;
         ByteArrayOutputStream mfBuf = new ByteArrayOutputStream();
 
         while (System.currentTimeMillis() < deadline && active) {
@@ -808,7 +809,14 @@ public final class RoadTestLogger {
                     if (pci == 0x00) {
                         int ln = raw[4] & 0x0F;
                         if (ln <= 0 || ln > 7) continue;
-                        if ((raw[5] & 0xFF) == 0x7F && ln >= 3 && raw[6] == reqBytes[0]) return null;
+                        if ((raw[5] & 0xFF) == 0x7F && ln >= 3 && raw[6] == reqBytes[0]) {
+                            // F-17: NRC 0x78 (ResponsePending) means ECU is busy — extend deadline instead of failing!
+                            if ((raw[7] & 0xFF) == 0x78) {
+                                deadline = Math.max(deadline, System.currentTimeMillis() + 1500);
+                                continue;
+                            }
+                            return null;
+                        }
                         if ((raw[5] & 0xFF) != expSid) continue;
                         if (reqBytes.length >= 2 && ln >= 2 && raw[6] != reqBytes[1]) continue;
                         byte[] out = new byte[ln];
@@ -818,6 +826,7 @@ public final class RoadTestLogger {
                         mfTotal = ((raw[4] & 0x0F) << 8) | (raw[5] & 0xFF);
                         mfBuf.reset();
                         mfBuf.write(raw, 6, 6);
+                        expectedSn = 1;
                         byte[] cur = mfBuf.toByteArray();
                         if (cur.length > 0 && (cur[0] & 0xFF) == expSid) {
                             sendCan(txId, new byte[]{0x30, 0x00, 0x00, 0, 0, 0, 0, 0});
@@ -826,6 +835,14 @@ public final class RoadTestLogger {
                             mfTotal = 0;
                         }
                     } else if (pci == 0x20 && mfTotal > 0) {
+                        // F-17: Verify 4-bit ISO-TP Consecutive Frame sequence number (0x21..0x2F, wrapping to 0x20)
+                        int sn = raw[4] & 0x0F;
+                        if (sn != expectedSn) {
+                            mfTotal = 0;
+                            mfBuf.reset();
+                            continue;
+                        }
+                        expectedSn = (expectedSn + 1) & 0x0F;
                         mfBuf.write(raw, 5, 7);
                         if (mfBuf.size() >= mfTotal) {
                             byte[] full = mfBuf.toByteArray();

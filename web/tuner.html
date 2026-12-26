@@ -117,7 +117,7 @@
       <div class="card">
         <h2>Tensão da Bateria Remota</h2>
         <div class="big-val" id="remoteVbatt">--.-- V</div>
-        <div class="sub-val" id="vbattSafety">Limite mínimo p/ Flash: 11.80 V</div>
+        <div class="sub-val" id="vbattSafety">Limite mínimo p/ Flash (Gate GREEN): 12.50 V</div>
       </div>
 
       <div class="card">
@@ -170,20 +170,27 @@
     async function refreshStatus() {
       try {
         const res = await fetch("/api/status", { headers: apiHeaders });
+        if (!res.ok) {
+          document.getElementById("routeModeBadge").textContent =
+            res.status === 401 ? "Autenticação necessária: informe ?token=<ROTP_AUTH_TOKEN>" : `Erro HTTP ${res.status}`;
+          return;
+        }
         const st = await res.json();
         document.getElementById("routeModeBadge").textContent = `Transporte Ativo: ${st.active_backend}`;
         if (st.browser_client_connected) {
           document.getElementById("clientState").textContent = st.client_telemetry.usb_open ? "ONLINE (USB OK)" : "ONLINE (Sem USB)";
           document.getElementById("clientState").style.color = st.client_telemetry.usb_open ? "#00e676" : "#ffab00";
           document.getElementById("clientFw").textContent = `Cabo: ${st.client_telemetry.fw_version || "—"}`;
-          const v = ((st.client_telemetry.vbatt_mv || st.local_vbatt_mv || 12600) / 1000).toFixed(2);
-          document.getElementById("remoteVbatt").textContent = `${v} V`;
+          const mv = Number(st.client_telemetry.vbatt_mv || 0);
+          document.getElementById("remoteVbatt").textContent = mv > 0 ? `${(mv / 1000).toFixed(2)} V` : "--.-- V";
+          document.getElementById("remoteVbatt").style.color = mv >= 12500 ? "#00e676" : (mv >= 12100 ? "#ffab00" : "#ff5252");
         } else {
           document.getElementById("clientState").textContent = st.local_usb_present ? "USB Local Ativa" : "Aguardando Cliente";
           document.getElementById("clientState").style.color = st.local_usb_present ? "#00e5ff" : "#8a9bb5";
           document.getElementById("clientFw").textContent = `Fallback Local: ${st.local_fw_version}`;
-          const v = ((st.local_vbatt_mv || 12600) / 1000).toFixed(2);
-          document.getElementById("remoteVbatt").textContent = `${v} V`;
+          const mv = Number(st.local_vbatt_mv || 0);
+          document.getElementById("remoteVbatt").textContent = mv > 0 ? `${(mv / 1000).toFixed(2)} V` : "--.-- V";
+          document.getElementById("remoteVbatt").style.color = mv >= 12500 ? "#00e676" : (mv >= 12100 ? "#ffab00" : "#8a9bb5");
         }
         document.getElementById("rpcCount").textContent = `${st.total_rpcs} RPCs`;
         const kb = ((st.client_telemetry?.bytes_transferred || 0) / 1024).toFixed(1);

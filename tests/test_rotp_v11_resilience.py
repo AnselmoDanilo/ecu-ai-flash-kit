@@ -43,15 +43,18 @@ import tunnel_hub as hub
 
 TEST_PORT = 9255
 TEST_HTTP = f"http://127.0.0.1:{TEST_PORT}"
-TEST_WS = f"ws://127.0.0.1:{TEST_PORT}/ws/tunnel?kind=chaos_edge&session=CHAOS-TEST"
+TEST_WS = f"ws://127.0.0.1:{TEST_PORT}/ws/tunnel?kind=chaos_edge&session=CHAOS-TEST&token={hub.ROTP_AUTH_TOKEN}"
 
 
 def http_post(path: str, payload: dict[str, Any], timeout: float = 20.0) -> tuple[int, dict[str, Any]]:
     data = json.dumps(payload).encode("utf-8")
+    hdrs = {"Content-Type": "application/json"}
+    if hub.ROTP_AUTH_TOKEN:
+        hdrs["X-ROTP-Token"] = hub.ROTP_AUTH_TOKEN
     req = urllib.request.Request(
         f"{TEST_HTTP}{path}",
         data=data,
-        headers={"Content-Type": "application/json"},
+        headers=hdrs,
         method="POST",
     )
     try:
@@ -171,7 +174,11 @@ async def run_all_tests() -> None:
     for _ in range(40):
         await asyncio.sleep(0.1)
         try:
-            urllib.request.urlopen(f"{TEST_HTTP}/api/status", timeout=1)
+            req_st = urllib.request.Request(
+                f"{TEST_HTTP}/api/status",
+                headers={"X-ROTP-Token": hub.ROTP_AUTH_TOKEN} if hub.ROTP_AUTH_TOKEN else {},
+            )
+            urllib.request.urlopen(req_st, timeout=1)
             break
         except Exception:
             pass
@@ -204,7 +211,9 @@ async def run_all_tests() -> None:
         print(f"  [PASS] READ_VBATT allowed in READ_ONLY -> {vb['vbatt_mv']/1000:.2f}V")
 
         print("\n=== TEST 2: Corrupt CRC32 Shield (0xDEADBEEF -> ERR_CRC_MISMATCH 0x99) ===")
+        hub.STATE.flash_active = True
         hub.STATE.write_armed = True
+        hub.STATE.write_armed_at = time.time()
         bad_frame = b"\x00\x00\x07\xe0\x36\x01" + b"\x55" * 64
         _, bad_rep = await asyncio.to_thread(
             http_post,
@@ -239,6 +248,7 @@ async def run_all_tests() -> None:
         assert edge.ecu_exec_counts.get(seq_test, 0) == 1, f"Duplicate ECU write detected! count={edge.ecu_exec_counts}"
         assert hub.STATE.grace_recoveries >= 1
         print(f"  [PASS] Survived 1.6s WS outage transparently in {dt:.2f}s | ECU executions: 1 (ZERO duplication)")
+        hub.STATE.flash_active = False
         hub.STATE.write_armed = False
 
         print("\n=== TEST 4: Forensic 2.0 MB vs 1.5 MB Binary Gate ===")
@@ -285,6 +295,8 @@ async def run_all_tests() -> None:
             print("\n=== TEST 6: Native 32-bit ROTPPhoneJ2534.dll + TestROTPJ2534.exe ===")
             env = os.environ.copy()
             env["ROTP_HUB_URL"] = f"{TEST_HTTP}/"
+            if hub.ROTP_AUTH_TOKEN:
+                env["ROTP_AUTH_TOKEN"] = hub.ROTP_AUTH_TOKEN
             proc = await asyncio.to_thread(
                 subprocess.run, [str(test_exe)], capture_output=True, text=True, env=env, timeout=15
             )

@@ -84,6 +84,8 @@ WM_GETTEXTLENGTH = 0x000E
 WM_COMMAND = 0x0111
 PBM_GETRANGE = 0x0407
 PBM_GETPOS = 0x0408
+FILE_DLG_CMB13_ID = 0x047C
+FILE_DLG_EDT1_ID = 0x0480
 
 
 def _pcmflash_candidates() -> list[Path]:
@@ -365,7 +367,8 @@ def _select_combo_item(parent_hwnd: int, combo_hwnd: int, idx: int) -> None:
 PCMFLASH_MODAL_ABORT_KEYWORDS = (
     "error", "fail", "not responding", "incorrect", "not supported",
     "cannot", "unable", "corrupt", "invalid", "mismatch", "unusual",
-    "warning", "different", "low voltage", "battery", "damage", "unsupported", "unknown",
+    "low voltage", "voltage is low", "voltage too low", "battery low",
+    "wrong file", "different ecu", "different module", "unsupported", "unknown",
 )
 
 PCMFLASH_MODAL_ALLOWLIST = (
@@ -381,12 +384,68 @@ PCMFLASH_MODAL_ALLOWLIST = (
 )
 
 
+def _get_window_pid(hwnd: int) -> int:
+    """Returns the Win32 Process ID owning hwnd (0 on error)."""
+    try:
+        pid = ctypes.c_ulong(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value)
+    except Exception:
+        return 0
+
+
+def _find_file_dialog_edit(dlg_hwnd: int) -> int | None:
+    """
+    Locates the authentic File Name Edit control inside a Win32 #32770 Open/Save dialog
+    using standard Common Dialog IDs (cmb13=0x047C -> child Edit, or edt1=0x0480),
+    avoiding the Windows 10/11 search box Edit control (F-09).
+    """
+    try:
+        for ctrl_id in (FILE_DLG_CMB13_ID, FILE_DLG_EDT1_ID):
+            h_ctrl = ctypes.windll.user32.GetDlgItem(dlg_hwnd, ctrl_id)
+            if not h_ctrl:
+                continue
+            cls = win32gui.GetClassName(h_ctrl)
+            if cls == "Edit":
+                return int(h_ctrl)
+            found_edit: list[int] = []
+
+            def _descend(c: int, _: Any) -> None:
+                try:
+                    if not found_edit and win32gui.GetClassName(c) == "Edit":
+                        found_edit.append(c)
+                except Exception:
+                    pass
+
+            win32gui.EnumChildWindows(h_ctrl, _descend, None)
+            if found_edit:
+                return found_edit[0]
+    except Exception:
+        pass
+    return None
+
+
+def select_abort_dialog_button(buttons: dict[str, int]) -> int | None:
+    """
+    Safely picks the cancel/dismiss button on an aborted Win32 modal (NB-06):
+    - Supports English & pt-BR ('No', 'Não', 'Cancel', 'Cancelar', 'Abort', 'Abortar', 'Close', 'Fechar')
+    - NEVER clicks 'OK' on multi-button dialogs (e.g. MB_OKCANCEL); only clicks 'OK' if it is the sole button (MB_OK).
+    """
+    for label in ("No", "Não", "Cancel", "Cancelar", "Abort", "Abortar", "Close", "Fechar"):
+        if label in buttons:
+            return buttons[label]
+    if len(buttons) == 1 and "OK" in buttons:
+        return buttons["OK"]
+    return None
+
+
 def classify_pcmflash_modal(text: str) -> str:
     """
-    Classifies a PCMflash Win32 modal dialog strictly:
+    Classifies a PCMflash Win32 modal dialog strictly (F-08):
       - 'completed': operation succeeded
-      - 'abort': error/warning/unusual condition -> must cancel and abort
-      - 'confirm': exact allowlisted expected prompt -> safe to confirm
+      - 'abort': fatal/error/unusual/low-voltage condition -> must cancel and abort
+      - 'confirm': exact allowlisted expected prompt (even if accompanied by standard
+                   precautionary text like 'Warning! Make sure battery voltage is stable') -> safe to confirm
       - 'unknown': unrecognized prompt -> NEVER auto-click
     """
     low = (text or "").lower()
@@ -512,10 +571,15 @@ class PcmFlashController:
         win32gui.EnumWindows(_enum, None)
         return found[0] if found else None
 
-    def find_modal_popups(self, main_hwnd: int | None = None) -> list[dict[str, Any]]:
-        """Finds any visible dialog/popup owned by PCMflash (confirmation, completion, error)."""
+    def find_modal_popups(self, main_hwnd: int | None = None, owner_pid: int = 0) -> list[dict[str, Any]]:
+        """Finds visible dialogs owned strictly by the PCMflash Process ID (NB-06)."""
         if not HAS_WIN32:
             return []
+        resolved_pid = owner_pid or (_get_window_pid(main_hwnd) if main_hwnd else 0)
+        if not resolved_pid:
+            existing = self.find_main_window()
+            if existing:
+                resolved_pid = _get_window_pid(existing)
         popups: list[dict[str, Any]] = []
 
         def _enum(hwnd: int, _: Any) -> None:
@@ -523,6 +587,8 @@ class PcmFlashController:
                 if not win32gui.IsWindowVisible(hwnd):
                     return
                 if main_hwnd and hwnd == main_hwnd:
+                    return
+                if resolved_pid and _get_window_pid(hwnd) != resolved_pid:
                     return
                 title = win32gui.GetWindowText(hwnd)
                 cls = win32gui.GetClassName(hwnd)
@@ -589,14 +655,14 @@ class PcmFlashController:
         time.sleep(0.4)
 
         self._emit("launching", 5, f"Abrindo PCMflash ({exe.name})...", {})
-        subprocess.Popen(
+        proc = subprocess.Popen(
             [str(exe)],
             cwd=str(exe.parent),
             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
         )
         deadline = time.time() + 30.0
         while time.time() < deadline:
-            for pop in self.find_modal_popups():
+            for pop in self.find_modal_popups(owner_pid=proc.pid):
                 low = pop["text"].lower()
                 if (
                     pop["title"].lower() == "download"
@@ -604,7 +670,7 @@ class PcmFlashController:
                     or "new version" in low
                     or "atualiza" in low
                 ):
-                    btn = pop["buttons"].get("Cancel") or pop["buttons"].get("No") or pop["buttons"].get("Não")
+                    btn = select_abort_dialog_button(pop["buttons"])
                     if btn:
                         _click_dialog_button(pop["hwnd"], btn)
                         time.sleep(0.3)
@@ -735,8 +801,9 @@ class PcmFlashController:
         if ctrl["crc_hwnd"]:
             checked = win32gui.SendMessage(ctrl["crc_hwnd"], BM_GETCHECK, 0, 0) == BST_CHECKED
             if not checked:
-                win32gui.SendMessage(ctrl["crc_hwnd"], BM_SETCHECK, BST_CHECKED, 0)
-                time.sleep(0.15)
+                # F-09: Use BM_CLICK (not BM_SETCHECK) so PCMflash receives BN_CLICKED and updates its internal flag
+                win32gui.SendMessage(ctrl["crc_hwnd"], BM_CLICK, 0, 0)
+                time.sleep(0.2)
 
         verified = self.inspect_controls(hwnd)
         if preferred_interface.lower() not in verified["interface_text"].lower():
@@ -747,18 +814,21 @@ class PcmFlashController:
         self.capture_screenshot(hwnd, "prepared")
         return verified
 
-    def _handle_open_file_dialog(self, target_path: Path) -> bool:
+    def _handle_open_file_dialog(self, target_path: Path, owner_hwnd: int | None = None) -> bool:
         opened = False
+        owner_pid = _get_window_pid(owner_hwnd) if owner_hwnd else 0
 
         def _enum(h: int, _: Any) -> None:
             nonlocal opened
             try:
                 if opened or not win32gui.IsWindowVisible(h):
                     return
+                if owner_pid and _get_window_pid(h) != owner_pid:
+                    return
                 cls = win32gui.GetClassName(h)
                 title = win32gui.GetWindowText(h).lower()
                 if cls == "#32770" and any(k in title for k in ("open", "abrir", "select", "selecionar")):
-                    edit_h = None
+                    edit_h = _find_file_dialog_edit(h)
                     open_btn = None
 
                     def _ch(c: int, __: Any) -> None:
@@ -766,9 +836,7 @@ class PcmFlashController:
                         try:
                             ccls = win32gui.GetClassName(c)
                             ct = _get_window_text(c).replace("&", "").strip().lower()
-                            if ccls == "Edit":
-                                edit_h = c
-                            elif ccls == "Button" and ct in ("open", "abrir", "ok"):
+                            if ccls == "Button" and ct in ("open", "abrir", "ok"):
                                 open_btn = c
                         except Exception:
                             pass
@@ -788,18 +856,21 @@ class PcmFlashController:
             pass
         return opened
 
-    def _handle_save_as_dialog(self, target_path: Path) -> bool:
+    def _handle_save_as_dialog(self, target_path: Path, owner_hwnd: int | None = None) -> bool:
         saved = False
+        owner_pid = _get_window_pid(owner_hwnd) if owner_hwnd else 0
 
         def _enum(h: int, _: Any) -> None:
             nonlocal saved
             try:
                 if saved or not win32gui.IsWindowVisible(h):
                     return
+                if owner_pid and _get_window_pid(h) != owner_pid:
+                    return
                 cls = win32gui.GetClassName(h)
                 title = win32gui.GetWindowText(h).lower()
                 if cls == "#32770" and any(k in title for k in ("save", "salvar")):
-                    edit_h = None
+                    edit_h = _find_file_dialog_edit(h)
                     save_btn = None
 
                     def _ch(c: int, __: Any) -> None:
@@ -807,9 +878,7 @@ class PcmFlashController:
                         try:
                             ccls = win32gui.GetClassName(c)
                             ct = _get_window_text(c).replace("&", "").strip().lower()
-                            if ccls == "Edit":
-                                edit_h = c
-                            elif ccls == "Button" and ct in ("save", "salvar"):
+                            if ccls == "Button" and ct in ("save", "salvar"):
                                 save_btn = c
                         except Exception:
                             pass
@@ -863,7 +932,7 @@ class PcmFlashController:
                 )
 
             if save_target is not None:
-                if self._handle_save_as_dialog(save_target):
+                if self._handle_save_as_dialog(save_target, owner_hwnd=hwnd):
                     self._emit(op_label, 98, f"Salvando backup em {save_target.name}...", {})
                     time.sleep(0.8)
 
@@ -900,7 +969,7 @@ class PcmFlashController:
                     }
                 if modal_kind == "abort":
                     self.capture_screenshot(hwnd, f"{op_label}_error")
-                    cancel_btn = pop["buttons"].get("No") or pop["buttons"].get("Não") or pop["buttons"].get("Cancel") or pop["buttons"].get("OK")
+                    cancel_btn = select_abort_dialog_button(pop["buttons"])
                     if cancel_btn:
                         _click_dialog_button(pop["hwnd"], cancel_btn)
                     return {
@@ -1056,7 +1125,7 @@ class PcmFlashController:
             _click_dialog_button(ctrl["main_hwnd"], browse_btn)
             for _ in range(20):
                 time.sleep(0.2)
-                if self._handle_open_file_dialog(load_path):
+                if self._handle_open_file_dialog(load_path, owner_hwnd=ctrl["main_hwnd"]):
                     loaded_via_dialog = True
                     time.sleep(0.4)
                     break

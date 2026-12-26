@@ -84,12 +84,28 @@ public final class TactrixUsbDriver {
     private final ArrayDeque<byte[]> ccpDtoQueue = new ArrayDeque<>();
     private volatile boolean inCcpChunk = false;
 
+    private static final class FilterRecord {
+        final int hwCh;
+        final int hwFilterId;
+        final Integer fcTxId;
+
+        FilterRecord(int hwCh, int hwFilterId, Integer fcTxId) {
+            this.hwCh = hwCh;
+            this.hwFilterId = hwFilterId;
+            this.fcTxId = fcTxId;
+        }
+    }
+
     private final Map<Integer, ByteArrayOutputStream> isoPartial = new ConcurrentHashMap<>();
     private final Set<Integer> fcTxIds = ConcurrentHashMap.newKeySet();
+    private final Map<Integer, Integer> fcTxIdCounts = new ConcurrentHashMap<>();
+    private final Map<Integer, FilterRecord> filterMap = new ConcurrentHashMap<>();
+    private final Set<Integer> openChannels = ConcurrentHashMap.newKeySet();
     private volatile int activeCh = CH_ISO15765;
     private volatile int lastTxProto = CH_ISO15765;
     private final int[] loopback = new int[10];
     private int nextFilterId = 1;
+    private volatile long longUdsOpUntilMs = 0L;
 
     private volatile long ecuMta = -1;
     private volatile long clientMta = -1;
@@ -454,9 +470,9 @@ public final class TactrixUsbDriver {
         lastBusActivityMs = System.currentTimeMillis();
 
         if ((status & (ST_TXIND | ST_LOOPBACK)) != 0) {
-            if (!inCcpChunk && (loopback[activeCh] != 0 || loopback[ch] != 0)) {
+            if (!inCcpChunk && (loopback[ch] != 0 || loopback[activeCh] != 0)) {
                 byte[] full = concat(canIdRaw, data);
-                enqueueRx(ch == CH_CAN ? lastTxProto : CH_ISO15765, 1, ts, full);
+                enqueueRx(ch, ch == CH_CAN ? lastTxProto : CH_ISO15765, 1, ts, full);
             }
             return;
         }
@@ -472,11 +488,16 @@ public final class TactrixUsbDriver {
                 }
                 return;
             }
-            enqueueRx(lastTxProto, 0, ts, concat(canIdRaw, data));
+            enqueueRx(CH_CAN, CH_CAN, 0, ts, concat(canIdRaw, data));
         } else if (ch == CH_ISO15765) {
             if ((status & ST_START) != 0 && (status & ST_END) == 0) {
-                isoPartial.put(canId, new ByteArrayOutputStream(256));
-                enqueueRx(CH_ISO15765, 2, ts, canIdRaw);
+                // F-12: Preserve initial payload bytes if ST_START carries data (avoid dropping chunks > 246 B)
+                ByteArrayOutputStream part = new ByteArrayOutputStream(256);
+                if (data.length > 0) {
+                    part.write(data, 0, data.length);
+                }
+                isoPartial.put(canId, part);
+                enqueueRx(CH_ISO15765, CH_ISO15765, 2, ts, canIdRaw);
                 return;
             }
             ByteArrayOutputStream part = isoPartial.get(canId);
@@ -486,19 +507,26 @@ public final class TactrixUsbDriver {
                         suppressNext7E = false;
                         return;
                     }
-                    enqueueRx(CH_ISO15765, 0, ts, concat(canIdRaw, data));
+                    // F-12: Track NRC 0x78 ResponsePending to pause autonomous TesterPresent during long Erase/Routine ops
+                    if (canId == 0x7E8 && data.length >= 3 && (data[0] & 0xFF) == 0x7F && (data[2] & 0xFF) == 0x78) {
+                        longUdsOpUntilMs = System.currentTimeMillis() + 6000L;
+                    } else if (canId == 0x7E8) {
+                        longUdsOpUntilMs = 0L;
+                    }
+                    enqueueRx(CH_ISO15765, CH_ISO15765, 0, ts, concat(canIdRaw, data));
                 }
                 return;
             }
             part.write(data, 0, data.length);
             if ((status & ST_END) != 0) {
                 isoPartial.remove(canId);
-                enqueueRx(CH_ISO15765, 0, ts, concat(canIdRaw, part.toByteArray()));
+                if (canId == 0x7E8) longUdsOpUntilMs = 0L;
+                enqueueRx(CH_ISO15765, CH_ISO15765, 0, ts, concat(canIdRaw, part.toByteArray()));
             }
         }
     }
 
-    private void enqueueRx(int proto, int rxStatus, long ts, byte[] full) {
+    private void enqueueRx(int targetCh, int proto, int rxStatus, long ts, byte[] full) {
         try {
             JSONObject obj = new JSONObject();
             obj.put("ProtocolID", proto);
@@ -508,7 +536,8 @@ public final class TactrixUsbDriver {
             obj.put("ExtraDataIndex", full.length);
             obj.put("DataB64", Base64.encodeToString(full, Base64.NO_WRAP));
             synchronized (rxLock) {
-                ArrayDeque<JSONObject> q = (activeCh == CH_CAN) ? rxQueue5 : rxQueue6;
+                // F-12: Route per physical/logical channel instead of overwriting a single global queue
+                ArrayDeque<JSONObject> q = (targetCh == CH_CAN) ? rxQueue5 : rxQueue6;
                 q.addLast(obj);
                 rxLock.notifyAll();
             }
@@ -523,10 +552,13 @@ public final class TactrixUsbDriver {
             String[] p = r.split("\\s+");
             if (p.length >= 3 && "arr".equals(p[0])) {
                 int mv = Integer.parseInt(p[2]);
-                if (mv > 5000) vbattMv = mv;
+                // NB-05: Fail closed — accept 0 mV / <= 5000 mV when OBD-II is unplugged!
+                if (mv >= 0) vbattMv = mv;
+                return vbattMv;
             }
         } catch (Exception ignored) { }
-        return vbattMv;
+        vbattMv = 0;
+        return 0;
     }
 
     private void keepAliveLoop() {
@@ -535,10 +567,13 @@ public final class TactrixUsbDriver {
                 Thread.sleep(400);
                 if (!open || inCcpChunk) continue;
                 if (udsSessionMode == 0x02 || udsSessionMode == 0x03) {
-                    long idle = System.currentTimeMillis() - lastBusActivityMs;
+                    long now = System.currentTimeMillis();
+                    // F-12: Do not inject TesterPresent during in-flight long UDS services (0x31 Erase / NRC 0x78)
+                    if (now < longUdsOpUntilMs) continue;
+                    long idle = now - lastBusActivityMs;
                     long threshold = wsLinkAlive ? 2000L : 1400L;
                     if (idle > threshold) {
-                        lastBusActivityMs = System.currentTimeMillis();
+                        lastBusActivityMs = now;
                         try {
                             if (kwpProgrammingMode) {
                                 // Bosch ME17.9.2 KWP2000 TesterPresent (0x3E) — absorb our own 0x7E reply
@@ -587,8 +622,13 @@ public final class TactrixUsbDriver {
                             try { cmd("atc" + c, new byte[0], 400); } catch (Exception ignored) {}
                         }
                     }
+                    openChannels.clear();
+                    filterMap.clear();
                     fcTxIds.clear();
+                    fcTxIdCounts.clear();
                     isoPartial.clear();
+                    nextFilterId = 1;
+                    longUdsOpUntilMs = 0L;
                     udsSessionMode = 0x01;
                     resp.put("status", STATUS_NOERROR);
                     return resp;
@@ -617,21 +657,27 @@ public final class TactrixUsbDriver {
                     int ch = (proto == CH_ISO15765) ? CH_ISO15765 : ((proto == CH_CAN) ? CH_CAN : proto);
                     activeCh = ch;
                     lastTxProto = ch;
-                    fcTxIds.clear();
-                    isoPartial.clear();
-                    synchronized (rxLock) {
-                        rxQueue5.clear();
-                        rxQueue6.clear();
-                        ccpDtoQueue.clear();
-                    }
-                    for (int oldCh : new int[]{6, 5}) {
-                        try { cmd("atc" + oldCh, new byte[0], 400); } catch (Exception ignored) {}
-                    }
+                    // F-12: Re-open ONLY the requested channel so concurrent J2534 CAN + ISO15765 channels coexist
                     if (ch == CH_ISO15765) {
+                        fcTxIds.clear();
+                        fcTxIdCounts.clear();
+                        isoPartial.clear();
+                        synchronized (rxLock) { rxQueue6.clear(); }
+                        try { cmd("atc6", new byte[0], 400); } catch (Exception ignored) {}
                         cmd("ato6 " + flags + " " + baud + " 0", new byte[0], 2000);
-                        cmd("ato5 " + flags + " " + baud + " 0", new byte[0], 2000);
+                        openChannels.add(CH_ISO15765);
+                        if (!openChannels.contains(CH_CAN)) {
+                            cmd("ato5 " + flags + " " + baud + " 0", new byte[0], 2000);
+                            openChannels.add(CH_CAN);
+                        }
                     } else {
+                        synchronized (rxLock) {
+                            rxQueue5.clear();
+                            ccpDtoQueue.clear();
+                        }
+                        try { cmd("atc" + ch, new byte[0], 400); } catch (Exception ignored) {}
                         cmd("ato" + ch + " " + flags + " " + baud + " 0", new byte[0], 2000);
+                        openChannels.add(ch);
                     }
                     resp.put("status", STATUS_NOERROR);
                     resp.put("channel_id", ch);
@@ -639,47 +685,96 @@ public final class TactrixUsbDriver {
                 }
 
                 case "disconnect": {
-                    if (open) {
-                        for (int c : new int[]{6, 5}) {
-                            try { cmd("atc" + c, new byte[0], 400); } catch (Exception ignored) {}
+                    int ch = req.optInt("channel_id", -1);
+                    if (ch == CH_CAN || ch == CH_ISO15765) {
+                        if (open) {
+                            try { cmd("atc" + ch, new byte[0], 400); } catch (Exception ignored) {}
                         }
+                        openChannels.remove(ch);
+                        if (ch == CH_ISO15765) {
+                            fcTxIds.clear();
+                            fcTxIdCounts.clear();
+                            isoPartial.clear();
+                            udsSessionMode = 0x01;
+                            longUdsOpUntilMs = 0L;
+                        }
+                        for (Map.Entry<Integer, FilterRecord> e : filterMap.entrySet()) {
+                            if (e.getValue().hwCh == ch) filterMap.remove(e.getKey());
+                        }
+                    } else {
+                        if (open) {
+                            for (int c : new int[]{6, 5}) {
+                                try { cmd("atc" + c, new byte[0], 400); } catch (Exception ignored) {}
+                            }
+                        }
+                        openChannels.clear();
+                        filterMap.clear();
+                        fcTxIds.clear();
+                        fcTxIdCounts.clear();
+                        isoPartial.clear();
+                        udsSessionMode = 0x01;
+                        longUdsOpUntilMs = 0L;
                     }
-                    fcTxIds.clear();
-                    udsSessionMode = 0x01;
                     resp.put("status", STATUS_NOERROR);
                     return resp;
                 }
 
                 case "start_filter": {
+                    int reqCh = req.optInt("channel_id", activeCh);
                     int fType = req.optInt("filter_type", 3);
                     byte[] m4 = pad4(Base64.decode(req.optString("mask", ""), Base64.DEFAULT));
                     byte[] p4 = pad4(Base64.decode(req.optString("pattern", ""), Base64.DEFAULT));
                     int fid = nextFilterId++;
+                    int hwCh;
+                    Integer fcTxId = null;
+                    String arfReply;
                     if (fType == 3) {
+                        hwCh = CH_ISO15765;
                         byte[] f4 = pad4(Base64.decode(req.optString("flow_control", ""), Base64.DEFAULT));
                         int txId = readBe32(f4, 0) & 0x1FFFFFFF;
+                        fcTxId = txId;
                         fcTxIds.add(txId);
+                        fcTxIdCounts.merge(txId, 1, Integer::sum);
                         byte[] pay = new byte[12];
                         System.arraycopy(m4, 0, pay, 0, 4);
                         System.arraycopy(p4, 0, pay, 4, 4);
                         System.arraycopy(f4, 0, pay, 8, 4);
-                        cmd("atf6 3 " + ISO15765_FRAME_PAD + " 4", pay, 1500);
+                        arfReply = cmd("atf6 3 " + ISO15765_FRAME_PAD + " 4", pay, 1500);
                     } else {
+                        hwCh = (reqCh == CH_ISO15765) ? CH_ISO15765 : CH_CAN;
                         byte[] pay = new byte[8];
                         System.arraycopy(m4, 0, pay, 0, 4);
                         System.arraycopy(p4, 0, pay, 4, 4);
-                        cmd("atf5 " + fType + " 0 4", pay, 1500);
+                        arfReply = cmd("atf" + hwCh + " " + fType + " 0 4", pay, 1500);
                     }
+                    // F-12: Parse actual Tactrix hardware filter ID from "arf <hwId> <seq>"
+                    int hwFilterId = fid;
+                    if (arfReply != null) {
+                        String[] parts = arfReply.trim().split("\\s+");
+                        if (parts.length >= 2 && "arf".equals(parts[0])) {
+                            try { hwFilterId = Integer.parseInt(parts[1]); } catch (NumberFormatException ignored) {}
+                        }
+                    }
+                    filterMap.put(fid, new FilterRecord(hwCh, hwFilterId, fcTxId));
                     resp.put("status", STATUS_NOERROR);
                     resp.put("filter_id", fid);
                     return resp;
                 }
 
                 case "stop_filter": {
-                    int ch = req.optInt("channel_id", CH_ISO15765);
+                    int reqCh = req.optInt("channel_id", CH_ISO15765);
                     int fid = req.optInt("filter_id", -1);
-                    if (!simulated && open && fid >= 0) {
-                        try { cmd("atf" + ch + " 0 " + fid, new byte[0], 800); } catch (Exception ignored) {}
+                    FilterRecord rec = filterMap.remove(fid);
+                    if (rec != null) {
+                        if (rec.fcTxId != null) {
+                            Integer remCount = fcTxIdCounts.compute(rec.fcTxId, (k, v) -> (v == null || v <= 1) ? null : v - 1);
+                            if (remCount == null) fcTxIds.remove(rec.fcTxId);
+                        }
+                        if (!simulated && open) {
+                            try { cmd("atf" + rec.hwCh + " 0 " + rec.hwFilterId, new byte[0], 800); } catch (Exception ignored) {}
+                        }
+                    } else if (!simulated && open && fid >= 0) {
+                        try { cmd("atf" + reqCh + " 0 " + fid, new byte[0], 800); } catch (Exception ignored) {}
                     }
                     resp.put("status", STATUS_NOERROR);
                     return resp;
@@ -802,9 +897,13 @@ public final class TactrixUsbDriver {
                             }
                         } else if (canId == 0x7E0 && (sid == 0x34 || sid == 0x36)) {
                             if (udsSessionMode == 0x01) udsSessionMode = 0x02;
+                        } else if (canId == 0x7E0 && sid == 0x31) {
+                            // F-12: Pause TesterPresent while Flash Erase / RoutineControl executes
+                            longUdsOpUntilMs = System.currentTimeMillis() + 4500L;
                         } else if (canId == 0x7E0 && sid == 0x11) {
                             udsSessionMode = 0x01;
                             kwpProgrammingMode = false;
+                            longUdsOpUntilMs = 0L;
                         }
                         if (canId == 0x6A0 && raw.length >= 12 && sid == 0x02) {
                             long addr = readLe32Unsigned(raw, 8);
@@ -838,13 +937,14 @@ public final class TactrixUsbDriver {
 
     private JSONObject handleReadMsgs(JSONObject req) throws Exception {
         JSONObject resp = new JSONObject();
+        int ch = req.optInt("channel_id", activeCh);
         int maxMsgs = req.optInt("max_msgs", 1);
         int timeoutMs = req.optInt("timeout", 1000);
         JSONArray out = new JSONArray();
         long deadline = System.currentTimeMillis() + timeoutMs;
 
         synchronized (rxLock) {
-            ArrayDeque<JSONObject> q = (activeCh == CH_CAN) ? rxQueue5 : rxQueue6;
+            ArrayDeque<JSONObject> q = (ch == CH_CAN) ? rxQueue5 : rxQueue6;
             while (out.length() < maxMsgs) {
                 if (!q.isEmpty()) {
                     JSONObject item = q.pollFirst();
@@ -907,6 +1007,9 @@ public final class TactrixUsbDriver {
             resp.put("frames_batched", nFrames);
             return resp;
         } catch (Exception e) {
+            // NB-11: Invalidate cached MTA pointers on mid-batch CCP failure so caller re-syncs SET_MTA
+            ecuMta = -1;
+            clientMta = -1;
             lastError = e.getMessage();
             resp.put("status", ERR_TIMEOUT);
             resp.put("DataB64", "");
