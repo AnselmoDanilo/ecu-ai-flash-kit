@@ -2,7 +2,7 @@
 
 Tools, resilient bridge protocol (`ROTP v1.1`), documentation, and an AI agent skill for **OBD-II ECU backup reading (`Read`) and writing (`Write`)** with automated safety checks.
 
-This repository covers only the **communication, integrity verification, and flashing workflow**, along with the ready-to-flash `v1.4` release binary for a matching ECU. It intentionally excludes any reverse-engineering or map-creation material.
+This repository covers only the **communication, integrity verification, and flashing workflow**. It does **not** distribute any ECU binary/calibration file, and it intentionally excludes any reverse-engineering or map-creation material.
 
 ---
 
@@ -118,7 +118,6 @@ For full explanations of each component and why it is required, see [docs/HARDWA
 | [`docs/COMPATIBLE_VEHICLES.md`](./docs/COMPATIBLE_VEHICLES.md) | Field-verified vehicles, untested vehicles that may work over J2534 OBD, and hardware limits |
 | [`docs/PROTOCOL_SPEC_ROTP_V1.md`](./docs/PROTOCOL_SPEC_ROTP_V1.md) | Binary framing, opcodes, and safety specification for ROTP v1.1 |
 | [`.agents/skills/ecu-safe-read-write/SKILL.md`](./.agents/skills/ecu-safe-read-write/SKILL.md) | Ready-to-use agent skill for safe ECU read/write workflows |
-| [`releases/v1.4/`](./releases/v1.4/README.md) | Ready-to-flash `v1.4` binary (`2.0 MB`), strict ECU compatibility table, and `SHA256SUMS.txt` |
 | [`SECURITY_AUDIT.md`](./SECURITY_AUDIT.md) | 12-point public-release security checklist and verification results |
 
 ---

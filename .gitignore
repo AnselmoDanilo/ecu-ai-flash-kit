@@ -36,13 +36,13 @@ drivers/rotp_j2534_dll/build/
 *.exe
 *.pdb
 
-# Vehicle backup dumps (allow ONLY the official release binary in releases/)
+# Vehicle ECU images / backup dumps (never commit ECU binaries)
 *.ori
 *.mod
 *.xdf
 *.kp
 *.a2l
-backups/*.bin
+*.bin
 
 # OS / IDE
 .DS_Store

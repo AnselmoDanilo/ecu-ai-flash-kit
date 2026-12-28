@@ -82,7 +82,7 @@ Confirm every check passes:
 - [ ] **`62/62` valid `sum16` checksum blocks**;
 - [ ] Intact signature regions and upper PFLASH bank (no artificial `0x00`/`0xFF` fill);
 - [ ] `SW Version` and `Calibration` match the live `Identification` readout;
-- [ ] `SHA-256` matches the release `SHA256SUMS.txt`.
+- [ ] `SHA-256` matches the expected hash supplied with the target file (no binaries are shipped in this repository).
 
 ---
 

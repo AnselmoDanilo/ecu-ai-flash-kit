@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -121,23 +122,17 @@ def main() -> int:
     results.append(("07. Loopback-only guard on /j2534 RPC endpoint", loopback_ok, "HTTP 403 for non-loopback hosts"))
     results.append(("08. Optional LAN Auth Token (constant-time HMAC compare)", auth_ok, "ROTP_AUTH_TOKEN supported on API & WS"))
 
-    # 9-10. Release binary forensic & privacy audit
-    rel_bin = ROOT / "releases" / "v1.4" / "Hyundai_Azera_HG_3.0_V6_ME17.9.2_E32_v1.4_2MB.bin"
-    sha_file = ROOT / "releases" / "v1.4" / "SHA256SUMS.txt"
-    audit = pcm.audit_flash_binary(rel_bin)
-    expected_sha = sha_file.read_text(encoding="ascii").strip().split()[0].lower() if sha_file.exists() else ""
-    bin_ok = bool(audit.get("ok")) and audit.get("sha256", "").lower() == expected_sha
-    results.append((
-        "09. Release v1.4 binary forensic audit (2.0 MB + 62/62 cks + SHA-256)",
-        bin_ok,
-        f"size={audit.get('size_bytes')} cks={audit.get('checksums_valid')}/62 sha={audit.get('sha256_short')}",
-    ))
-
-    raw_bin = rel_bin.read_bytes() if rel_bin.exists() else b""
-    vin_hits = re.findall(rb"KMH[A-Z0-9]{14}", raw_bin)
-    mail_hits = re.findall(rb"[A-Za-z0-9._%+-]+@(?:gmail|hotmail|outlook)\.com", raw_bin, re.IGNORECASE)
-    bin_priv_ok = len(vin_hits) == 0 and len(mail_hits) == 0
-    results.append(("10. Release v1.4 binary privacy (0 VIN / 0 email)", bin_priv_ok, "0 VIN, 0 email strings in PFLASH"))
+    # 9-10. No ECU binaries published in the repository
+    ecu_ext = {".bin", ".ori", ".mod", ".hex", ".s19", ".frf", ".sgo"}
+    try:
+        tracked = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines()
+    except Exception:
+        tracked = [str(f.relative_to(ROOT)).replace("\\", "/") for f in ROOT.rglob("*") if f.is_file() and ".git" not in f.parts]
+    bin_hits = [t for t in tracked if Path(t).suffix.lower() in ecu_ext]
+    results.append(("09. Zero ECU binaries tracked in repository", len(bin_hits) == 0, ", ".join(bin_hits[:5]) or "No .bin/.ori/.mod/.hex tracked"))
+    gi_txt = (ROOT / ".gitignore").read_text(encoding="utf-8") if (ROOT / ".gitignore").exists() else ""
+    gi_ok = any(l.strip() == "*.bin" for l in gi_txt.splitlines())
+    results.append(("10. .gitignore blocks all *.bin ECU images", gi_ok, "*.bin ignored globally"))
 
     # 11. Agent Skill structure
     skill_path = ROOT / ".agents" / "skills" / "ecu-safe-read-write" / "SKILL.md"

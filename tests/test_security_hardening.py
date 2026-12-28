@@ -380,171 +380,175 @@ async def run_security_tests() -> None:
         hub.STATE.preflight["ran_at"] = time.time()
 
         # F-02: Missing backup & missing live ECU Identify MUST block request-write-approval & arm-write
-        rel_bin = ROOT_DIR / "releases" / "v1.4" / "Hyundai_Azera_HG_3.0_V6_ME17.9.2_E32_v1.4_2MB.bin"
-        orig_dongle_fn = pcm.check_license_dongle
-        orig_j2534_fn = pcm.check_rotp_j2534_registered
-        orig_backups_root = pcm.BACKUPS_ROOT
-        tmp_bkp_dir = Path(tempfile.mkdtemp(prefix="rotp_bkp_test_"))
-        try:
-            pcm.check_license_dongle = lambda: {"present": True, "devices": [{"Status": "OK"}]}
-            pcm.check_rotp_j2534_registered = lambda: {"rotp_registered": True, "drivers": [{"Name": "ROTP"}]}
-            pcm.BACKUPS_ROOT = tmp_bkp_dir
-            hub.STATE.refresh_host_inventory()
-            v14 = next(b for b in hub.STATE.verified_bins if b["ok"])
-            hub.STATE.ecu_info = {}
-            c_no_bkp, b_no_bkp = await asyncio.to_thread(
-                http_req, "/api/request-write-approval", "POST", {"bin_id": v14["id"], "expected_sha256": v14["sha256"]}
-            )
-            assert c_no_bkp == 400 and "backup" in b_no_bkp.decode().lower(), f"F-02 failed: missing backup allowed ({c_no_bkp}: {b_no_bkp.decode()})"
-
-            # Place verified 2.0 MB backup in isolated temp backups/
-            shutil.copy2(rel_bin, tmp_bkp_dir / "ECU_ORI_BACKUP_2MB.bin")
-
-            # Still missing live Identify -> MUST block
-            c_no_id, b_no_id = await asyncio.to_thread(
-                http_req, "/api/request-write-approval", "POST", {"bin_id": v14["id"], "expected_sha256": v14["sha256"]}
-            )
-            assert c_no_id == 400 and "identific" in b_no_id.decode().lower(), f"F-02 failed: missing Identify allowed ({c_no_id})"
-
-            # Wrong live ECU SW/Cal -> MUST block
-            hub.STATE.ecu_info = {
-                "sw_version": "WRONG-SW-999",
-                "calibration": "9999XXXX",
-                "identified_at": time.time(),
-                "simulated": False,
-            }
-            c_wrong_ecu, _ = await asyncio.to_thread(
-                http_req, "/api/request-write-approval", "POST", {"bin_id": v14["id"], "expected_sha256": v14["sha256"]}
-            )
-            assert c_wrong_ecu == 400, f"F-02 failed: wrong live ECU SW/Cal allowed ({c_wrong_ecu})"
-
-            # Valid matching physical ECU Identify
-            hub.STATE.ecu_info = {
-                "sw_version": pcm.EXPECTED_ECU_SW,
-                "calibration": pcm.EXPECTED_ECU_CAL,
-                "identified_at": time.time(),
-                "simulated": False,
-            }
-
-            # F-03: Plain human_confirmed=True without out-of-band approval_token MUST fail with 403
-            c_inband, _ = await asyncio.to_thread(
-                http_req, "/api/arm-write", "POST", {"bin_id": v14["id"], "sha256": v14["sha256"], "human_confirmed": True}
-            )
-            assert c_inband == 403, f"F-03 failed: in-band human_confirmed=True accepted ({c_inband})"
-
-            # Step 1: Request out-of-band approval -> HTTP 202, MUST NOT leak operator_code or approval_token
-            # NB-02: Default loopback WS (127.0.0.1) MUST NOT receive operator_code or self-approve!
-            c_req, b_req = await asyncio.to_thread(
-                http_req, "/api/request-write-approval", "POST", {"bin_id": v14["id"], "expected_sha256": v14["sha256"]}
-            )
-            req_data = json.loads(b_req.decode())
-            assert c_req == 202 and req_data["status"] == "pending_out_of_band_approval"
-            assert "operator_code" not in req_data and "approval_token" not in req_data
-            assert req_data["edge_notified"] is False, "NB-02 failed: loopback WS should not receive operator_code!"
-            cid = req_data["challenge_id"]
-            await edge.send_edge_approval(cid, True)
-            await asyncio.sleep(0.15)
-            assert len(edge.approval_acks) == 0, "NB-02 failed: loopback WS self-approved write!"
-
-            # Read operator_code from server's out-of-band console state and verify /api/approve-write
-            oob_code = hub.STATE.pending_write_approval["operator_code"]
-
-            # Wrong code -> 403
-            c_bad_code, _ = await asyncio.to_thread(
-                http_req, "/api/approve-write", "POST", {"challenge_id": cid, "operator_code": "000000"}
-            )
-            if oob_code != "000000":
-                assert c_bad_code == 403
-
-            # Valid out-of-band operator code -> returns single-use approval_token
-            c_ok_code, b_ok_code = await asyncio.to_thread(
-                http_req, "/api/approve-write", "POST", {"challenge_id": cid, "operator_code": oob_code}
-            )
-            assert c_ok_code == 200
-            appr_tok = json.loads(b_ok_code.decode())["approval_token"]
-
-            # Arm with valid OOB approval_token -> 200
-            c_arm_ok, _ = await asyncio.to_thread(
-                http_req, "/api/arm-write", "POST", {"bin_id": v14["id"], "sha256": v14["sha256"], "approval_token": appr_tok}
-            )
-            assert c_arm_ok == 200 and hub.STATE.write_armed is True
-
-            # Single-use replay of approval_token -> MUST fail 403
-            c_replay, _ = await asyncio.to_thread(
-                http_req, "/api/arm-write", "POST", {"bin_id": v14["id"], "sha256": v14["sha256"], "approval_token": appr_tok}
-            )
-            assert c_replay == 403
-
-            # PoC-6b: Dropping VBATT to 11.5 V via telemetry MUST immediately auto-disarm write_armed!
-            await edge.send_telemetry({"usb_open": True, "simulated": False, "vbatt_mv": 11500})
-            await asyncio.sleep(0.2)
-            assert hub.STATE.compute_gate()[0] == "RED"
-            assert hub.STATE.write_armed is False, "PoC-6b failed: write_armed stayed True at 11.5V RED!"
-
-            # NB-05: OBD-II unplug (0 mV) MUST fail closed to RED (never fall back to cached 12.65V)!
-            edge.vbatt_mv = 0
-            hub.STATE.client_telemetry["vbatt_mv"] = 12650
-            mv_live = await hub._refresh_live_vbatt()
-            assert mv_live == 0 and hub.STATE.client_telemetry["vbatt_mv"] == 0 and hub.STATE.compute_gate()[0] == "RED"
-
-            # NB-04 & R3-01: USB detach clears ecu_info; non-live-read self-target backup rejected; ECU_LIVE_READ_* rollback allowed
-            await edge.send_telemetry({"usb_open": False, "simulated": False, "vbatt_mv": 0})
-            await asyncio.sleep(0.15)
-            assert hub.STATE.ecu_info == {}, "NB-04 failed: USB detach did not clear STATE.ecu_info!"
-            bkp_self, _ = hub.STATE.has_verified_backup(target_path=str(tmp_bkp_dir / "ECU_ORI_BACKUP_2MB.bin"))
-            assert bkp_self is False, "NB-04 failed: non-live-read target binary self-satisfied has_verified_backup!"
-            live_read_bkp = tmp_bkp_dir / "ECU_LIVE_READ_20261226_140000.bin"
-            (tmp_bkp_dir / "ECU_ORI_BACKUP_2MB.bin").rename(live_read_bkp)
-            bkp_rollback, _ = hub.STATE.has_verified_backup(target_path=str(live_read_bkp))
-            assert bkp_rollback is True, "R3-01 failed: authentic ECU_LIVE_READ_* stock rollback was blocked!"
-
-            # R3-03: Loopback detection across IPv4, IPv6 ('::1', '[::1]:port', '::1:port'), and 'proxy:127.0.0.1'
-            assert hub._edge_peer_is_loopback("127.0.0.1:54321") is True
-            assert hub._edge_peer_is_loopback("::1") is True
-            assert hub._edge_peer_is_loopback("[::1]:54321") is True
-            assert hub._edge_peer_is_loopback("::1:54321") is True
-            assert hub._edge_peer_is_loopback("proxy:127.0.0.1") is True
-            assert hub._edge_peer_is_loopback("proxy:198.51.100.25") is False
-            assert hub._effective_peer_host({"x-forwarded-for": "198.51.100.25"}, "127.0.0.1") == "127.0.0.1"
-
-            # Restore physical USB + 12.65V + live ECU ID and test non-loopback Edge WS approval (NB-01/NB-02)
-            edge.vbatt_mv = 12650
-            await edge.send_telemetry({"usb_open": True, "simulated": False, "vbatt_mv": 12650})
-            await asyncio.sleep(0.15)
-            hub.STATE.ecu_info = {
-                "sw_version": pcm.EXPECTED_ECU_SW,
-                "calibration": pcm.EXPECTED_ECU_CAL,
-                "identified_at": time.time(),
-                "simulated": False,
-            }
-            prev_loop_flag = hub.ROTP_ALLOW_LOOPBACK_EDGE_APPROVAL
+        rel_bin = Path(os.environ.get("ROTP_TEST_BIN", "")) if os.environ.get("ROTP_TEST_BIN") else None
+        if rel_bin is None or not rel_bin.is_file():
+            print("  [SKIP] F-02/F-03/NB-04/R3-01 binary-dependent checks: ROTP_TEST_BIN not set.")
+        else:
+            os.environ["ROTP_BIN_DIR"] = str(rel_bin.parent)
+            orig_dongle_fn = pcm.check_license_dongle
+            orig_j2534_fn = pcm.check_rotp_j2534_registered
+            orig_backups_root = pcm.BACKUPS_ROOT
+            tmp_bkp_dir = Path(tempfile.mkdtemp(prefix="rotp_bkp_test_"))
             try:
-                hub.ROTP_ALLOW_LOOPBACK_EDGE_APPROVAL = True
-                c_req2, b_req2 = await asyncio.to_thread(
+                pcm.check_license_dongle = lambda: {"present": True, "devices": [{"Status": "OK"}]}
+                pcm.check_rotp_j2534_registered = lambda: {"rotp_registered": True, "drivers": [{"Name": "ROTP"}]}
+                pcm.BACKUPS_ROOT = tmp_bkp_dir
+                hub.STATE.refresh_host_inventory()
+                v14 = next(b for b in hub.STATE.verified_bins if b["ok"])
+                hub.STATE.ecu_info = {}
+                c_no_bkp, b_no_bkp = await asyncio.to_thread(
                     http_req, "/api/request-write-approval", "POST", {"bin_id": v14["id"], "expected_sha256": v14["sha256"]}
                 )
-                assert c_req2 == 202
-                cid2 = json.loads(b_req2.decode())["challenge_id"]
-                await edge.send_edge_approval(cid2, True)
-                await asyncio.sleep(0.2)
-                assert hub.STATE.pending_write_approval is None, "NB-01 failed: pending_write_approval not cleared!"
-                ack2 = next(a for a in edge.approval_acks if a.get("challenge_id") == cid2)
-                assert ack2["approved"] is True and ack2["bin_id"] == v14["id"]
-                c_arm2, _ = await asyncio.to_thread(
-                    http_req, "/api/arm-write", "POST", {"bin_id": v14["id"], "sha256": v14["sha256"], "approval_token": ack2["approval_token"]}
+                assert c_no_bkp == 400 and "backup" in b_no_bkp.decode().lower(), f"F-02 failed: missing backup allowed ({c_no_bkp}: {b_no_bkp.decode()})"
+
+                # Place verified 2.0 MB backup in isolated temp backups/
+                shutil.copy2(rel_bin, tmp_bkp_dir / "ECU_ORI_BACKUP_2MB.bin")
+
+                # Still missing live Identify -> MUST block
+                c_no_id, b_no_id = await asyncio.to_thread(
+                    http_req, "/api/request-write-approval", "POST", {"bin_id": v14["id"], "expected_sha256": v14["sha256"]}
                 )
-                assert c_arm2 == 200 and hub.STATE.write_armed is True
-                hub.STATE.write_armed_at = time.time() - (hub.WRITE_ARM_TTL_S + 5.0)
-                hub.STATE.enforce_arm_invariants()
-                assert hub.STATE.write_armed is False, "F-01 TTL expiry did not auto-disarm write_armed!"
+                assert c_no_id == 400 and "identific" in b_no_id.decode().lower(), f"F-02 failed: missing Identify allowed ({c_no_id})"
+
+                # Wrong live ECU SW/Cal -> MUST block
+                hub.STATE.ecu_info = {
+                    "sw_version": "WRONG-SW-999",
+                    "calibration": "9999XXXX",
+                    "identified_at": time.time(),
+                    "simulated": False,
+                }
+                c_wrong_ecu, _ = await asyncio.to_thread(
+                    http_req, "/api/request-write-approval", "POST", {"bin_id": v14["id"], "expected_sha256": v14["sha256"]}
+                )
+                assert c_wrong_ecu == 400, f"F-02 failed: wrong live ECU SW/Cal allowed ({c_wrong_ecu})"
+
+                # Valid matching physical ECU Identify
+                hub.STATE.ecu_info = {
+                    "sw_version": pcm.EXPECTED_ECU_SW,
+                    "calibration": pcm.EXPECTED_ECU_CAL,
+                    "identified_at": time.time(),
+                    "simulated": False,
+                }
+
+                # F-03: Plain human_confirmed=True without out-of-band approval_token MUST fail with 403
+                c_inband, _ = await asyncio.to_thread(
+                    http_req, "/api/arm-write", "POST", {"bin_id": v14["id"], "sha256": v14["sha256"], "human_confirmed": True}
+                )
+                assert c_inband == 403, f"F-03 failed: in-band human_confirmed=True accepted ({c_inband})"
+
+                # Step 1: Request out-of-band approval -> HTTP 202, MUST NOT leak operator_code or approval_token
+                # NB-02: Default loopback WS (127.0.0.1) MUST NOT receive operator_code or self-approve!
+                c_req, b_req = await asyncio.to_thread(
+                    http_req, "/api/request-write-approval", "POST", {"bin_id": v14["id"], "expected_sha256": v14["sha256"]}
+                )
+                req_data = json.loads(b_req.decode())
+                assert c_req == 202 and req_data["status"] == "pending_out_of_band_approval"
+                assert "operator_code" not in req_data and "approval_token" not in req_data
+                assert req_data["edge_notified"] is False, "NB-02 failed: loopback WS should not receive operator_code!"
+                cid = req_data["challenge_id"]
+                await edge.send_edge_approval(cid, True)
+                await asyncio.sleep(0.15)
+                assert len(edge.approval_acks) == 0, "NB-02 failed: loopback WS self-approved write!"
+
+                # Read operator_code from server's out-of-band console state and verify /api/approve-write
+                oob_code = hub.STATE.pending_write_approval["operator_code"]
+
+                # Wrong code -> 403
+                c_bad_code, _ = await asyncio.to_thread(
+                    http_req, "/api/approve-write", "POST", {"challenge_id": cid, "operator_code": "000000"}
+                )
+                if oob_code != "000000":
+                    assert c_bad_code == 403
+
+                # Valid out-of-band operator code -> returns single-use approval_token
+                c_ok_code, b_ok_code = await asyncio.to_thread(
+                    http_req, "/api/approve-write", "POST", {"challenge_id": cid, "operator_code": oob_code}
+                )
+                assert c_ok_code == 200
+                appr_tok = json.loads(b_ok_code.decode())["approval_token"]
+
+                # Arm with valid OOB approval_token -> 200
+                c_arm_ok, _ = await asyncio.to_thread(
+                    http_req, "/api/arm-write", "POST", {"bin_id": v14["id"], "sha256": v14["sha256"], "approval_token": appr_tok}
+                )
+                assert c_arm_ok == 200 and hub.STATE.write_armed is True
+
+                # Single-use replay of approval_token -> MUST fail 403
+                c_replay, _ = await asyncio.to_thread(
+                    http_req, "/api/arm-write", "POST", {"bin_id": v14["id"], "sha256": v14["sha256"], "approval_token": appr_tok}
+                )
+                assert c_replay == 403
+
+                # PoC-6b: Dropping VBATT to 11.5 V via telemetry MUST immediately auto-disarm write_armed!
+                await edge.send_telemetry({"usb_open": True, "simulated": False, "vbatt_mv": 11500})
+                await asyncio.sleep(0.2)
+                assert hub.STATE.compute_gate()[0] == "RED"
+                assert hub.STATE.write_armed is False, "PoC-6b failed: write_armed stayed True at 11.5V RED!"
+
+                # NB-05: OBD-II unplug (0 mV) MUST fail closed to RED (never fall back to cached 12.65V)!
+                edge.vbatt_mv = 0
+                hub.STATE.client_telemetry["vbatt_mv"] = 12650
+                mv_live = await hub._refresh_live_vbatt()
+                assert mv_live == 0 and hub.STATE.client_telemetry["vbatt_mv"] == 0 and hub.STATE.compute_gate()[0] == "RED"
+
+                # NB-04 & R3-01: USB detach clears ecu_info; non-live-read self-target backup rejected; ECU_LIVE_READ_* rollback allowed
+                await edge.send_telemetry({"usb_open": False, "simulated": False, "vbatt_mv": 0})
+                await asyncio.sleep(0.15)
+                assert hub.STATE.ecu_info == {}, "NB-04 failed: USB detach did not clear STATE.ecu_info!"
+                bkp_self, _ = hub.STATE.has_verified_backup(target_path=str(tmp_bkp_dir / "ECU_ORI_BACKUP_2MB.bin"))
+                assert bkp_self is False, "NB-04 failed: non-live-read target binary self-satisfied has_verified_backup!"
+                live_read_bkp = tmp_bkp_dir / "ECU_LIVE_READ_20261226_140000.bin"
+                (tmp_bkp_dir / "ECU_ORI_BACKUP_2MB.bin").rename(live_read_bkp)
+                bkp_rollback, _ = hub.STATE.has_verified_backup(target_path=str(live_read_bkp))
+                assert bkp_rollback is True, "R3-01 failed: authentic ECU_LIVE_READ_* stock rollback was blocked!"
+
+                # R3-03: Loopback detection across IPv4, IPv6 ('::1', '[::1]:port', '::1:port'), and 'proxy:127.0.0.1'
+                assert hub._edge_peer_is_loopback("127.0.0.1:54321") is True
+                assert hub._edge_peer_is_loopback("::1") is True
+                assert hub._edge_peer_is_loopback("[::1]:54321") is True
+                assert hub._edge_peer_is_loopback("::1:54321") is True
+                assert hub._edge_peer_is_loopback("proxy:127.0.0.1") is True
+                assert hub._edge_peer_is_loopback("proxy:198.51.100.25") is False
+                assert hub._effective_peer_host({"x-forwarded-for": "198.51.100.25"}, "127.0.0.1") == "127.0.0.1"
+
+                # Restore physical USB + 12.65V + live ECU ID and test non-loopback Edge WS approval (NB-01/NB-02)
+                edge.vbatt_mv = 12650
+                await edge.send_telemetry({"usb_open": True, "simulated": False, "vbatt_mv": 12650})
+                await asyncio.sleep(0.15)
+                hub.STATE.ecu_info = {
+                    "sw_version": pcm.EXPECTED_ECU_SW,
+                    "calibration": pcm.EXPECTED_ECU_CAL,
+                    "identified_at": time.time(),
+                    "simulated": False,
+                }
+                prev_loop_flag = hub.ROTP_ALLOW_LOOPBACK_EDGE_APPROVAL
+                try:
+                    hub.ROTP_ALLOW_LOOPBACK_EDGE_APPROVAL = True
+                    c_req2, b_req2 = await asyncio.to_thread(
+                        http_req, "/api/request-write-approval", "POST", {"bin_id": v14["id"], "expected_sha256": v14["sha256"]}
+                    )
+                    assert c_req2 == 202
+                    cid2 = json.loads(b_req2.decode())["challenge_id"]
+                    await edge.send_edge_approval(cid2, True)
+                    await asyncio.sleep(0.2)
+                    assert hub.STATE.pending_write_approval is None, "NB-01 failed: pending_write_approval not cleared!"
+                    ack2 = next(a for a in edge.approval_acks if a.get("challenge_id") == cid2)
+                    assert ack2["approved"] is True and ack2["bin_id"] == v14["id"]
+                    c_arm2, _ = await asyncio.to_thread(
+                        http_req, "/api/arm-write", "POST", {"bin_id": v14["id"], "sha256": v14["sha256"], "approval_token": ack2["approval_token"]}
+                    )
+                    assert c_arm2 == 200 and hub.STATE.write_armed is True
+                    hub.STATE.write_armed_at = time.time() - (hub.WRITE_ARM_TTL_S + 5.0)
+                    hub.STATE.enforce_arm_invariants()
+                    assert hub.STATE.write_armed is False, "F-01 TTL expiry did not auto-disarm write_armed!"
+                finally:
+                    hub.ROTP_ALLOW_LOOPBACK_EDGE_APPROVAL = prev_loop_flag
             finally:
-                hub.ROTP_ALLOW_LOOPBACK_EDGE_APPROVAL = prev_loop_flag
-        finally:
-            pcm.check_license_dongle = orig_dongle_fn
-            pcm.check_rotp_j2534_registered = orig_j2534_fn
-            pcm.BACKUPS_ROOT = orig_backups_root
-            shutil.rmtree(tmp_bkp_dir, ignore_errors=True)
-        print("  [PASS] PoC-6 blocked, OOB approval enforced, live ECU + backup verified, 60s TTL & auto-disarm confirmed.")
+                pcm.check_license_dongle = orig_dongle_fn
+                pcm.check_rotp_j2534_registered = orig_j2534_fn
+                pcm.BACKUPS_ROOT = orig_backups_root
+                shutil.rmtree(tmp_bkp_dir, ignore_errors=True)
+            print("  [PASS] PoC-6 blocked, OOB approval enforced, live ECU + backup verified, 60s TTL & auto-disarm confirmed.")
 
         # ------------------------------------------------------------------
         # B-05, B-06, B-07, B-08
@@ -655,8 +659,9 @@ async def run_security_tests() -> None:
             write_rpcs = [r for r in edge.received_rpcs if r.get("op") == "write_msgs" and r.get("seq_id")]
             assert len(write_rpcs) >= 1
 
-        strict_res = pcm.audit_flash_binary(rel_bin, profile="tc1767_me1792")
-        assert strict_res["ok"] and "PCMflash" in strict_res["rsa_verification_note"]
+        if rel_bin is not None and rel_bin.is_file():
+            strict_res = pcm.audit_flash_binary(rel_bin, profile="tc1767_me1792")
+            assert strict_res["ok"] and "PCMflash" in strict_res["rsa_verification_note"]
         with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
             tf.write(bytes((i * 31) & 0xFF for i in range(1048576)))
             tmp_1mb = Path(tf.name)

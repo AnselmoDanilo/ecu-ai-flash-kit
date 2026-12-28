@@ -17,8 +17,8 @@ flowchart LR
 
     subgraph SCOPE["Scope and Binary Integrity"]
         S1["5. Zero map-creation internals"]
-        S2["6. Binary privacy (.bin with 0 VIN)"]
-        S3["7. SHA-256 + 62/62 checksums"]
+        S2["6. Zero ECU binaries published"]
+        S3["7. .gitignore blocks *.bin"]
         S4["8. License and hardware disclaimer"]
     end
 
@@ -47,8 +47,8 @@ Validated with `python scripts/security_audit.py`, `python tests/test_rotp_v11_r
 | 07 | **Default `READ_ONLY` interlock** | Accidental ECU write on server startup | `write_armed = False` on boot and automatically reset in `finally`; blocks UDS `0x10 0x02`, `0x31 FF00`, `0x34`, `0x36`, and `0x37` | **PASS** |
 | 08 | **Loopback guard on `/j2534`** | Unauthorized remote J2534/CAN injection over LAN | `POST /` and `POST /j2534` return **HTTP `403`** for any non-loopback client (`127.0.0.1` / `::1` only) | **PASS** |
 | 09 | **Optional LAN auth (`ROTP_AUTH_TOKEN`)** | Unauthenticated control access on shared Wi-Fi | Constant-time token validation (`hmac.compare_digest`) across HTTP APIs and WebSockets (`/ws/tunnel`, `/ws/status`) | **PASS** |
-| 10 | **Release `v1.4` forensic check (`.bin`)** | Distributing truncated (`1.5 MB`) or checksum-broken image | Verified: exact `2,097,152 bytes`, `62/62` valid `sum16` blocks, upper bank intact, `SHA-256` matches `SHA256SUMS.txt` | **PASS** |
-| 11 | **Release `v1.4` binary privacy** | Leaking vehicle VIN, immobilizer keys, or watermarks | String inspection confirmed `0` VIN, `0` emails, and `0` third-party marks (VIN/immo live in separate EEPROM/DFLASH) | **PASS** |
+| 10 | **Zero ECU binaries published** | Distributing vehicle calibration images | The `v1.4` release binary was withdrawn; `security_audit.py` asserts no `.bin`/`.ori`/`.mod`/`.hex` file is tracked by Git | **PASS** |
+| 11 | **Global `*.bin` ignore** | Accidental commit of ECU dumps or calibrations | `.gitignore` blocks `*.bin`, `*.ori`, `*.mod`, `*.xdf`, `*.kp`, `*.a2l` repository-wide | **PASS** |
 | 12 | **License, disclaimer, and Skill** | Misuse without hardware risk awareness | `LICENSE` (MIT + Automotive Hardware Disclaimer) and `.agents/skills/ecu-safe-read-write/SKILL.md` validated | **PASS** |
 
 ---

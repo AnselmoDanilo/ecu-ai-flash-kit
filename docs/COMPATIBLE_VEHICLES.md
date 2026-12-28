@@ -3,7 +3,7 @@
 This list distinguishes between **field-verified vehicles** (tested end-to-end on real hardware with this toolkit) and **untested vehicles** that share compatible SAE J2534 / OBD-II CAN protocols and may work with the same bridge architecture.
 
 > [!IMPORTANT]
-> The `v1.4` binary inside `releases/v1.4/` is **strictly for the single tested ECU HW/SW/Cal listed below**. Never flash it onto any other vehicle or software revision.
+> This repository does **not** ship any ECU binary. Only flash a file whose HW/SW/Cal IDs match your ECU's live `Identification` exactly, and always keep a full original `Read` backup.
 
 ---
 

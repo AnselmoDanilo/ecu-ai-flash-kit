@@ -252,20 +252,23 @@ async def run_all_tests() -> None:
         hub.STATE.write_armed = False
 
         print("\n=== TEST 4: Forensic 2.0 MB vs 1.5 MB Binary Gate ===")
-        rel_bin = ROOT_DIR / "releases" / "v1.4" / "Hyundai_Azera_HG_3.0_V6_ME17.9.2_E32_v1.4_2MB.bin"
-        a2 = pcm.audit_flash_binary(rel_bin)
-        assert a2["ok"] and a2["checksums_valid"] == 62, f"Release v1.4 2MB audit failed: {a2}"
-        print(f"  [PASS] Release v1.4 2.0 MB: 62/62 cks, SHA={a2['sha256_short']}")
+        rel_bin = Path(os.environ.get("ROTP_TEST_BIN", "")) if os.environ.get("ROTP_TEST_BIN") else None
+        if rel_bin is None or not rel_bin.is_file():
+            print("  [SKIP] ROTP_TEST_BIN not set: no ECU binary is shipped in this repository.")
+        else:
+            a2 = pcm.audit_flash_binary(rel_bin)
+            assert a2["ok"] and a2["checksums_valid"] == 62, f"Release v1.4 2MB audit failed: {a2}"
+            print(f"  [PASS] Release v1.4 2.0 MB: 62/62 cks, SHA={a2['sha256_short']}")
 
-        with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
-            tf.write(rel_bin.read_bytes()[:1572864])
-            tmp_15 = Path(tf.name)
-        try:
-            a15 = pcm.audit_flash_binary(tmp_15)
-            assert (not a15["ok"]) and any("1,5 MB" in e for e in a15["errors"]), f"1.5MB should be rejected: {a15}"
-            print(f"  [PASS] Trimmed 1.5 MB REJECTED: {a15['errors'][0]}")
-        finally:
-            tmp_15.unlink(missing_ok=True)
+            with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
+                tf.write(rel_bin.read_bytes()[:1572864])
+                tmp_15 = Path(tf.name)
+            try:
+                a15 = pcm.audit_flash_binary(tmp_15)
+                assert (not a15["ok"]) and any("1,5 MB" in e for e in a15["errors"]), f"1.5MB should be rejected: {a15}"
+                print(f"  [PASS] Trimmed 1.5 MB REJECTED: {a15['errors'][0]}")
+            finally:
+                tmp_15.unlink(missing_ok=True)
 
         print("\n=== TEST 5: LAN Auth Token (ROTP_AUTH_TOKEN) & Loopback Guard ===")
         assert hub._is_loopback("127.0.0.1") is True and hub._is_loopback("::1") is True
